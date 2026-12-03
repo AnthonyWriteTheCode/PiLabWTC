@@ -184,23 +184,21 @@ foreach ($ourServices as $s) {
 
 function get_service_version(string $unit, array $serviceSecurityMap): array {
     $sec = $serviceSecurityMap[$unit] ?? $serviceSecurityMap[$unit . '.service'] ?? null;
-    $installed = (string)($sec['installed_version'] ?? '');
+    $installed = function_exists('resolve_service_version') ? resolve_service_version($unit) : '';
+    if ($installed === '' || $installed === 'installed') {
+        $installed = (string)($sec['installed_version'] ?? '');
+    }
     $candidate = (string)($sec['candidate_version'] ?? '');
     $hasPatch = !empty($sec['has_patch']);
 
     if (empty($installed) || $installed === 'installed') {
-        if (function_exists('resolve_service_version')) {
-            $installed = resolve_service_version($unit);
-        }
-        if (empty($installed) || $installed === 'installed') {
-            $u = strtolower($unit);
-            if (str_starts_with($u, 'php')) {
-                $installed = (defined('PHP_VERSION') && PHP_VERSION ? PHP_VERSION : '');
-            } elseif (str_starts_with($u, 'wtc-')) {
-                $installed = '1.2.0 (PiLab)';
-            } else {
-                $installed = '';
-            }
+        $u = strtolower($unit);
+        if (str_starts_with($u, 'php')) {
+            $installed = (defined('PHP_VERSION') && PHP_VERSION ? PHP_VERSION : '');
+        } elseif (str_starts_with($u, 'wtc-')) {
+            $installed = '1.2.0 (PiLab)';
+        } else {
+            $installed = '';
         }
     }
 
@@ -304,18 +302,22 @@ $secReport['high_count'] = count(array_filter($secReport['issues'], fn($i) => st
 $secReport['medium_count'] = count(array_filter($secReport['issues'], fn($i) => strtolower((string)($i['severity'] ?? '')) === 'medium'));
 $secReport['low_count'] = count(array_filter($secReport['issues'], fn($i) => strtolower((string)($i['severity'] ?? '')) === 'low'));
 
-if ($secReport['critical_count'] > 0) {
+if ($secReport['critical_count'] > 0 || $secReport['total_vulnerabilities'] >= 100 || $secReport['high_count'] >= 25) {
     $secReport['grade'] = 'F';
-    $secReport['grade_label'] = 'Vulnerable';
+    $secReport['grade_label'] = 'Critical Risk';
     $secReport['grade_color'] = '#f85149';
-} elseif ($secReport['high_count'] > 0) {
+} elseif ($secReport['high_count'] >= 5 || $secReport['total_vulnerabilities'] >= 25) {
+    $secReport['grade'] = 'D';
+    $secReport['grade_label'] = 'High Risk';
+    $secReport['grade_color'] = '#ff7b72';
+} elseif ($secReport['high_count'] > 0 || $secReport['medium_count'] >= 10) {
     $secReport['grade'] = 'C';
     $secReport['grade_label'] = 'Needs Attention';
-    $secReport['grade_color'] = '#ff7b72';
-} elseif ($secReport['medium_count'] > 0) {
+    $secReport['grade_color'] = '#db6d28';
+} elseif ($secReport['medium_count'] > 0 || $secReport['low_count'] >= 5) {
     $secReport['grade'] = 'B';
-    $secReport['grade_label'] = 'Moderate';
-    $secReport['grade_color'] = '#e3b341';
+    $secReport['grade_label'] = 'Fair';
+    $secReport['grade_color'] = '#d29922';
 } elseif ($secReport['low_count'] > 0) {
     $secReport['grade'] = 'A';
     $secReport['grade_label'] = 'Good';
@@ -538,7 +540,7 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
         <div style="display:flex;align-items:center;gap:14px">
             <div id="secGradeBox" style="width:52px;height:52px;border-radius:10px;background:<?= h($secReport['grade_color'] ?? '#3fb950') ?>22;border:2px solid <?= h($secReport['grade_color'] ?? '#3fb950') ?>;display:flex;flex-direction:column;align-items:center;justify-content:center">
                 <span id="secGradeLetter" style="font-size:1.4rem;font-weight:800;color:<?= h($secReport['grade_color'] ?? '#3fb950') ?>;line-height:1"><?= h($secReport['grade'] ?? 'A') ?></span>
-                <span style="font-size:0.6rem;text-transform:uppercase;color:#8b949e;letter-spacing:0.5px">Grade</span>
+                <span id="secGradeSubLabel" style="font-size:0.6rem;text-transform:uppercase;color:#8b949e;letter-spacing:0.5px">Grade</span>
             </div>
             <div>
                 <h3 style="margin:0;display:flex;align-items:center;gap:8px">
@@ -777,7 +779,7 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
                                         <b style="font-size:0.92rem;color:#e6edf3"><?= h($s['name']) ?></b>
                                         <?= service_version_badge($s['unit'], $serviceSecurityMap) ?>
                                     </div>
-                                    <code style="font-size:0.78rem;color:#79c0ff"><?= h($s['unit']) ?></code>
+                                    <code style="font-size:0.78rem;color:#79c0ff"><?= h($s['unit']) ?><?php $pinRow = service_pin_info($s['unit']); if (!empty($pinRow['source_build']) && !empty($pinRow['version'])): ?> <span style="color:#d2a8ff">(running custom <?= h($pinRow['version']) ?>)</span><?php endif; ?></code>
                                 </div>
                             </td>
                             <td><?= service_status_badge($s) ?></td>
@@ -819,10 +821,25 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
                                         onclick="showServiceJournalLogs('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')">📜 Logs</button>
                                     <button type="button" class="btn" style="padding:3px 8px;font-size:0.75rem;border-color:#388bfd44;color:#58a6ff"
                                         onclick="openServicePatchModal('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')">🛡️ Patch</button>
+                                    <button type="button" class="btn btn-upgrade-service" id="btn-upgrade-<?= h($s['unit']) ?>"
+                                        style="padding:3px 8px;font-size:0.75rem;border-color:#2ea04366;color:#3fb950"
+                                        onclick="upgradeServiceToLatest('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>', this)"
+                                        title="Upgrade <?= h($s['unit']) ?> to the latest available version">⬆️ Upgrade</button>
+                                    <?php if (service_is_stack_unit($s['unit'])): ?>
+                                    <button type="button" class="btn btn-versions-service" id="btn-versions-<?= h($s['unit']) ?>"
+                                        style="padding:3px 8px;font-size:0.75rem;border-color:#a371f766;color:#d2a8ff"
+                                        onclick="openServiceVersionsModal('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')"
+                                        title="Choose a specific version (upgrade or downgrade)">🔀 Versions<?= service_pin_info($s['unit']) ? ' 📌' : '' ?></button>
+                                    <?php endif; ?>
                                     <?php if (!empty($s['is_running'])): ?>
                                         <?= form('service_ctl', ['service' => $s['unit'], 'do' => 'restart'], '🔄 Restart', 'btn', 'Restart service ' . $s['unit'] . '?') ?>
                                         <?= form('service_ctl', ['service' => $s['unit'], 'do' => 'stop'], '⏹ Stop', 'btn-ctrl danger', 'Stop service ' . $s['unit'] . '?') ?>
                                     <?php else: ?>
+                                        <?php if (!empty($s['is_failed'])): ?>
+                                            <button type="button" class="btn" style="padding:3px 8px;font-size:0.75rem;border-color:#d2992266;color:#f2cc60"
+                                                onclick="repairServiceUnit('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>', this)"
+                                                title="Diagnose and repair failed service <?= h($s['unit']) ?>">🔧 Repair</button>
+                                        <?php endif; ?>
                                         <?= form('service_ctl', ['service' => $s['unit'], 'do' => 'start'], '▶ Start', 'btn-pri', 'Start service ' . $s['unit'] . '?') ?>
                                     <?php endif; ?>
                                     <?php if (($s['enabled'] ?? '') === 'enabled'): ?>
@@ -913,6 +930,16 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
                                         onclick="showServiceJournalLogs('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')">📜 Logs</button>
                                     <button type="button" class="btn" style="padding:3px 8px;font-size:0.75rem;border-color:#388bfd44;color:#58a6ff"
                                         onclick="openServicePatchModal('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')">🛡️ Patch</button>
+                                    <button type="button" class="btn btn-upgrade-service" id="btn-upgrade-<?= h($s['unit']) ?>"
+                                        style="padding:3px 8px;font-size:0.75rem;border-color:#2ea04366;color:#3fb950"
+                                        onclick="upgradeServiceToLatest('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>', this)"
+                                        title="Upgrade <?= h($s['unit']) ?> to the latest available version">⬆️ Upgrade</button>
+                                    <?php if (service_is_stack_unit($s['unit'])): ?>
+                                    <button type="button" class="btn btn-versions-service" id="btn-versions-<?= h($s['unit']) ?>"
+                                        style="padding:3px 8px;font-size:0.75rem;border-color:#a371f766;color:#d2a8ff"
+                                        onclick="openServiceVersionsModal('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')"
+                                        title="Choose a specific version (upgrade or downgrade)">🔀 Versions<?= service_pin_info($s['unit']) ? ' 📌' : '' ?></button>
+                                    <?php endif; ?>
                                     <?php if (!empty($s['is_running'])): ?>
                                         <?= form('service_ctl', ['service' => $s['unit'], 'do' => 'restart'], '🔄 Restart', 'btn', 'Restart ' . $s['unit'] . '?') ?>
                                         <?= form('service_ctl', ['service' => $s['unit'], 'do' => 'stop'], '⏹ Stop', 'btn-ctrl danger', 'Stop ' . $s['unit'] . '?') ?>
@@ -1039,6 +1066,16 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
                                     onclick="showServiceJournalLogs('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')">📜 Logs</button>
                                 <button type="button" class="btn" style="padding:3px 8px;font-size:0.75rem;border-color:#388bfd44;color:#58a6ff"
                                     onclick="openServicePatchModal('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')">🛡️ Patch</button>
+                                <button type="button" class="btn btn-upgrade-service" id="btn-upgrade-<?= h($s['unit']) ?>"
+                                    style="padding:3px 8px;font-size:0.75rem;border-color:#2ea04366;color:#3fb950"
+                                    onclick="upgradeServiceToLatest('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>', this)"
+                                    title="Upgrade <?= h($s['unit']) ?> to the latest available version">⬆️ Upgrade</button>
+                                    <?php if (service_is_stack_unit($s['unit'])): ?>
+                                    <button type="button" class="btn btn-versions-service" id="btn-versions-<?= h($s['unit']) ?>"
+                                        style="padding:3px 8px;font-size:0.75rem;border-color:#a371f766;color:#d2a8ff"
+                                        onclick="openServiceVersionsModal('<?= h($s['unit']) ?>', '<?= h($s['name']) ?>')"
+                                        title="Choose a specific version (upgrade or downgrade)">🔀 Versions<?= service_pin_info($s['unit']) ? ' 📌' : '' ?></button>
+                                    <?php endif; ?>
                                 <?php if (!empty($s['is_running'])): ?>
                                     <?= form('service_ctl', ['service' => $s['unit'], 'do' => 'restart'], '🔄 Restart', 'btn', 'Restart kernel/system service ' . $s['unit'] . '?') ?>
                                     <?php if (!$isCriticalKernel): ?>
@@ -1165,9 +1202,11 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
                 </div>
                 <div style="display:flex;justify-content:space-between;align-items:center">
                     <span style="color:#8b949e">Operation:</span>
-                    <span id="patchModalOpDesc" style="color:#58a6ff;font-family:monospace;font-size:0.78rem">apt-get install --only-upgrade &amp; reload unit</span>
+                    <span id="patchModalOpDesc" style="color:#58a6ff;font-family:monospace;font-size:0.78rem">apt-get upgrade &amp; reload unit</span>
                 </div>
             </div>
+
+            <div id="patchModalDiag" style="display:none;background:#2b220d;border:1px solid #bb8009;border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:0.82rem;color:#e3b341;line-height:1.45"></div>
 
             <!-- Vulnerabilities & Security Advisories Section -->
             <h4 style="margin:16px 0 8px 0;font-size:0.92rem;color:#e6edf3;display:flex;align-items:center;gap:6px">
@@ -1183,8 +1222,12 @@ function service_security_badge(string $unit, array $serviceSecurityMap, array $
             <input type="hidden" name="action" value="service_patch">
             <input type="hidden" name="service" id="patchFormServiceInput" value="">
             <input type="hidden" name="back" value="services">
-            <div style="display:flex;justify-content:flex-end;gap:8px">
+            <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
                 <button type="button" class="btn" onclick="closeServicePatchModal()">Close</button>
+                <button type="button" id="patchModalUpgradeBtn" class="btn" style="border-color:#2ea04366;color:#3fb950"
+                    onclick="upgradeServiceToLatest(document.getElementById('patchFormServiceInput').value, document.getElementById('patchModalUnitName').innerText, this)">
+                    ⬆️ Upgrade to Latest Version
+                </button>
                 <button type="submit" id="patchModalSubmitBtn" class="btn-pri" style="background:#238636;border-color:#2ea043">
                     🛡️ Apply Security Patch
                 </button>
@@ -1758,7 +1801,7 @@ async function checkServiceRowCve(unit, btn) {
     }
 }
 
-function updateRowSecurityUi(unit, data) {
+function updateRowSecurityUi(unit, data, skipAdvisories = false) {
     if (!data) return;
     const badgeContainer = document.getElementById('sec-badge-' + unit);
     const row = document.querySelector('tr.service-row[data-unit="' + unit + '"]');
@@ -1844,11 +1887,25 @@ function updateRowSecurityUi(unit, data) {
         verBadge.title = 'Security hardening active \u2022 All CVEs mitigated';
     }
 
-    appendSecurityAdvisories(unit, pendingCves, data.version);
-    recalculateSecurityMetrics();
+    if (!skipAdvisories) {
+        const combinedAdvisories = [
+            ...pendingCves,
+            ...((data.code_issues || []).map(ci => ({
+                id: ci.id || 'CODE-CHECK',
+                severity: ci.severity || 'medium',
+                title: ci.title || ci.id,
+                desc: ci.description || ci.desc || '',
+                mitigation: ci.file ? ('Inspect and harden ' + ci.file) : 'Review configuration hardening rules.'
+            })))
+        ];
+        appendSecurityAdvisories(unit, combinedAdvisories, data.version);
+        if (data.report && data.report.grade) {
+            applyGradeVisuals(data.report.grade, data.report.grade_label, data.report.grade_color);
+        }
+    }
 }
 
-function appendSecurityAdvisories(unit, pendingCves, version) {
+function appendSecurityAdvisories(unit, pendingCves, version, skipMetrics = false) {
     const listEl = document.getElementById('securityIssuesList');
     if (!listEl) return;
 
@@ -1913,7 +1970,48 @@ function appendSecurityAdvisories(unit, pendingCves, version) {
         });
     }
 
-    recalculateSecurityMetrics();
+    if (!skipMetrics) {
+        recalculateSecurityMetrics();
+    }
+}
+
+function applyGradeVisuals(grade, gradeLabel, gradeColor, subLabel = 'Grade') {
+    const color = gradeColor || '#3fb950';
+    const elLetter = document.getElementById('secGradeLetter');
+    if (elLetter) {
+        elLetter.innerText = grade;
+        elLetter.style.color = color;
+    }
+    const elSub = document.getElementById('secGradeSubLabel');
+    if (elSub) {
+        elSub.innerText = subLabel;
+        elSub.style.color = subLabel === 'Grading' ? color : '#8b949e';
+    }
+    const elBox = document.getElementById('secGradeBox');
+    if (elBox) {
+        elBox.style.borderColor = color;
+        elBox.style.background = color + '22';
+    }
+    const elBadge = document.getElementById('secGradeBadge');
+    if (elBadge && gradeLabel) {
+        elBadge.innerText = gradeLabel;
+        elBadge.style.color = color;
+        elBadge.style.borderColor = color + '66';
+        elBadge.style.background = color + '22';
+    }
+}
+
+function setSecurityGradingState(isGrading, pctText = '') {
+    if (isGrading) {
+        const label = pctText ? ('Grading... ' + pctText) : 'Grading...';
+        applyGradeVisuals('⏳', label, '#e3b341', 'Grading');
+    } else {
+        const elSub = document.getElementById('secGradeSubLabel');
+        if (elSub) {
+            elSub.innerText = 'Grade';
+            elSub.style.color = '#8b949e';
+        }
+    }
 }
 
 function recalculateSecurityMetrics() {
@@ -1924,12 +2022,14 @@ function recalculateSecurityMetrics() {
     let criticalCount = 0;
     let highCount = 0;
     let mediumCount = 0;
+    let lowCount = 0;
 
     cards.forEach(card => {
         const sev = (card.getAttribute('data-severity') || '').toLowerCase();
         if (sev === 'critical') criticalCount++;
         else if (sev === 'high') highCount++;
         else if (sev === 'medium') mediumCount++;
+        else lowCount++;
     });
 
     const elTotal = document.getElementById('metricTotalVulns');
@@ -1969,41 +2069,29 @@ function recalculateSecurityMetrics() {
     let gradeLabel = 'Excellent';
     let gradeColor = '#3fb950';
 
-    if (criticalCount > 0) {
+    if (criticalCount > 0 || totalVulns >= 100 || highCount >= 25) {
         grade = 'F';
         gradeLabel = 'Critical Risk';
         gradeColor = '#f85149';
-    } else if (highCount > 0) {
+    } else if (highCount >= 5 || totalVulns >= 25) {
         grade = 'D';
         gradeLabel = 'High Risk';
         gradeColor = '#ff7b72';
-    } else if (mediumCount > 0) {
-        grade = 'B';
+    } else if (highCount > 0 || mediumCount >= 10) {
+        grade = 'C';
         gradeLabel = 'Needs Attention';
+        gradeColor = '#db6d28';
+    } else if (mediumCount > 0 || lowCount >= 5) {
+        grade = 'B';
+        gradeLabel = 'Fair';
         gradeColor = '#d29922';
     } else if (totalVulns > 0) {
-        grade = 'B';
-        gradeLabel = 'Needs Attention';
-        gradeColor = '#d29922';
+        grade = 'A';
+        gradeLabel = 'Good';
+        gradeColor = '#58a6ff';
     }
 
-    const elLetter = document.getElementById('secGradeLetter');
-    if (elLetter) {
-        elLetter.innerText = grade;
-        elLetter.style.color = gradeColor;
-    }
-    const elBox = document.getElementById('secGradeBox');
-    if (elBox) {
-        elBox.style.borderColor = gradeColor;
-        elBox.style.background = gradeColor + '22';
-    }
-    const elBadge = document.getElementById('secGradeBadge');
-    if (elBadge) {
-        elBadge.innerText = gradeLabel;
-        elBadge.style.color = gradeColor;
-        elBadge.style.borderColor = gradeColor + '66';
-        elBadge.style.background = gradeColor + '22';
-    }
+    applyGradeVisuals(grade, gradeLabel, gradeColor, 'Grade');
 
     const btnToggle = document.getElementById('btnToggleIssues');
     if (btnToggle) {
@@ -2078,40 +2166,161 @@ function recalculateSecurityMetrics() {
     }
 }
 
+function applySecurityReportSummary(report) {
+    if (!report) return;
+
+    const listEl = document.getElementById('securityIssuesList');
+    if (listEl && Array.isArray(report.issues)) {
+        listEl.innerHTML = '';
+        // Group issues by unit so appendSecurityAdvisories keeps ALL issues per unit without wiping siblings
+        const groupedByUnit = {};
+        report.issues.forEach(iss => {
+            const unitName = iss.unit || iss.category || 'system';
+            if (!groupedByUnit[unitName]) groupedByUnit[unitName] = [];
+            groupedByUnit[unitName].push({
+                id: iss.cve || iss.id,
+                severity: iss.severity || 'medium',
+                title: iss.title || iss.id,
+                desc: iss.desc || iss.description || '',
+                mitigation: iss.remediation || 'Review and remediate in Services Monitor.'
+            });
+        });
+        Object.keys(groupedByUnit).forEach(unitName => {
+            appendSecurityAdvisories(unitName, groupedByUnit[unitName], '', true);
+        });
+    }
+
+    if (Array.isArray(report.services)) {
+        report.services.forEach(s => {
+            if (!s.unit) return;
+            const matchingCves = (report.issues || [])
+                .filter(iss => iss.unit === s.unit && iss.category === 'package_cve')
+                .map(iss => ({
+                    id: iss.cve || iss.id,
+                    severity: iss.severity || 'high',
+                    title: iss.title || iss.id,
+                    fixed_version: s.candidate_version || 'Latest security release',
+                    is_affected: true,
+                    status: 'pending'
+                }));
+            const matchingCode = (report.issues || [])
+                .filter(iss => iss.unit === s.unit && iss.category === 'code_config');
+            updateRowSecurityUi(s.unit, {
+                ok: true,
+                unit: s.unit,
+                version: s.installed_version || '',
+                has_vulnerabilities: !!s.has_patch || matchingCode.length > 0,
+                badge_text: s.has_patch ? ('⚠️ ' + (s.cve || 'Vulnerable') + ((s.cve_count > 1) ? (' (+' + (s.cve_count - 1) + ')') : '')) : (matchingCode.length > 0 ? ('⚠️ Config/Code (' + matchingCode.length + ')') : '🛡️ Patched'),
+                badge_type: (s.has_patch || matchingCode.length > 0) ? 'vulnerable' : 'patched',
+                primary_cve: matchingCves[0] || (s.has_patch ? { id: s.cve || 'Security Patch', fixed_version: s.candidate_version } : null),
+                pending_cves: matchingCves,
+                code_issues: matchingCode,
+                cves: matchingCves,
+                scanned_at: s.last_scanned || ''
+            }, true);
+        });
+    }
+
+    recalculateSecurityMetrics();
+    // Apply authoritative backend grade & totals (especially when hundreds of issues exist)
+    if (report.grade) {
+        applyGradeVisuals(report.grade, report.grade_label, report.grade_color, 'Grade');
+    }
+    if (typeof report.total_vulnerabilities === 'number') {
+        const elTotal = document.getElementById('metricTotalVulns');
+        if (elTotal) {
+            elTotal.innerText = report.total_vulnerabilities;
+            elTotal.style.color = report.total_vulnerabilities > 0 ? '#f85149' : '#3fb950';
+        }
+        const elCrit = document.getElementById('metricCriticalCves');
+        if (elCrit && typeof report.critical_count === 'number') {
+            elCrit.innerText = report.critical_count;
+            elCrit.style.color = report.critical_count > 0 ? '#f85149' : '#8b949e';
+        }
+        const elHigh = document.getElementById('metricHighSev');
+        if (elHigh && typeof report.high_count === 'number') {
+            elHigh.innerText = report.high_count;
+            elHigh.style.color = report.high_count > 0 ? '#ff7b72' : '#8b949e';
+        }
+        const elMed = document.getElementById('metricMediumSev');
+        if (elMed && typeof report.medium_count === 'number') {
+            elMed.innerText = report.medium_count;
+            elMed.style.color = report.medium_count > 0 ? '#e3b341' : '#8b949e';
+        }
+        const btnToggle = document.getElementById('btnToggleIssues');
+        if (btnToggle) {
+            btnToggle.style.display = report.total_vulnerabilities > 0 ? 'inline-block' : 'none';
+            btnToggle.innerHTML = `⚠️ View Advisories (${report.total_vulnerabilities})`;
+        }
+    }
+}
+
 async function scanVulnerabilities(btn) {
     const rows = Array.from(document.querySelectorAll('tr.service-row'));
     if (!rows || rows.length === 0) return;
 
+    setSecurityGradingState(true);
     if (btn) {
         btn.disabled = true;
         btn.dataset.origHtml = btn.innerHTML;
+        btn.innerHTML = '<span class="refresh-icon spinning">🔍</span> Starting worker...';
     }
 
-    const totalCount = rows.length;
-    const CHUNK_SIZE = 4;
-
-    for (let i = 0; i < totalCount; i += CHUNK_SIZE) {
-        const batch = rows.slice(i, i + CHUNK_SIZE);
-        const inProgress = Math.min(i + batch.length, totalCount);
-
-        if (btn) {
-            btn.innerHTML = `<span class="refresh-icon spinning">🔍</span> Scanning (${inProgress}/${totalCount})...`;
-        }
-
-        // Run batch of up to 4 services concurrently in parallel
-        await Promise.all(batch.map(async (row) => {
-            const unit = row.getAttribute('data-unit');
-            if (!unit) return;
-            const rowBtn = document.getElementById('btn-cve-check-' + unit);
-            try {
-                await checkServiceRowCve(unit, rowBtn);
-            } catch (err) {
-                console.error('Scan error for ' + unit, err);
+    let bgCompleted = false;
+    try {
+        // Trigger background CVE + code vulnerability audit worker (non-blocking)
+        const startRes = await fetch('/?action=service_security_scan&async=1&force=1');
+        const startData = await startRes.json();
+        if (startData && startData.ok) {
+            for (let attempt = 0; attempt < 150; attempt++) {
+                await new Promise(resolve => setTimeout(resolve, 1200));
+                const stRes = await fetch('/?action=cve_scan_status');
+                const stData = await stRes.json();
+                const pct = stData && stData.status ? (stData.status.percent || 0) : 0;
+                const phase = stData && stData.status && stData.status.phase ? stData.status.phase : 'Scanning...';
+                setSecurityGradingState(true, pct + '%');
+                if (btn) {
+                    const shortPhase = phase.length > 28 ? (phase.slice(0, 26) + '...') : phase;
+                    btn.innerHTML = `<span class="refresh-icon spinning">🔍</span> ${pct}% · ${secEscapeHtml(shortPhase)}`;
+                }
+                if (stData && !stData.running) {
+                    if (stData.report) {
+                        applySecurityReportSummary(stData.report);
+                        bgCompleted = true;
+                    }
+                    break;
+                }
             }
-        }));
+        }
+    } catch (bgErr) {
+        console.warn('Background CVE worker unavailable, falling back to direct scan', bgErr);
+    }
 
-        // Yield to browser UI thread so animations and user interactions stay completely fluid
-        await new Promise(resolve => setTimeout(resolve, 40));
+    // Fallback: iterate rows safely if background worker could not complete
+    if (!bgCompleted) {
+        const totalCount = rows.length;
+        const CHUNK_SIZE = 2;
+        for (let i = 0; i < totalCount; i += CHUNK_SIZE) {
+            const batch = rows.slice(i, i + CHUNK_SIZE);
+            const inProgress = Math.min(i + batch.length, totalCount);
+            const pct = Math.round((inProgress / totalCount) * 100);
+            setSecurityGradingState(true, pct + '%');
+            if (btn) {
+                btn.innerHTML = `<span class="refresh-icon spinning">🔍</span> Scanning (${inProgress}/${totalCount})...`;
+            }
+            await Promise.all(batch.map(async (row) => {
+                const unit = row.getAttribute('data-unit');
+                if (!unit) return;
+                const rowBtn = document.getElementById('btn-cve-check-' + unit);
+                try {
+                    await checkServiceRowCve(unit, rowBtn);
+                } catch (err) {
+                    console.error('Scan error for ' + unit, err);
+                }
+            }));
+            await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        recalculateSecurityMetrics();
     }
 
     const lastScanEl = document.getElementById('metricLastScan');
@@ -2144,6 +2353,14 @@ function openServicePatchModal(unit, name) {
     const opDesc = document.getElementById('patchModalOpDesc');
 
     if (modal) modal.style.display = 'flex';
+    const diagBox = document.getElementById('patchModalDiag');
+    if (diagBox) {
+        diagBox.style.display = 'none';
+        diagBox.innerHTML = '';
+    }
+    if (submitBtn) {
+        submitBtn.disabled = false;
+    }
     if (titleEl) titleEl.innerText = '🛡️ ' + (name || unit) + ' Vulnerability Audit';
     if (unitEl) unitEl.innerText = unit;
     if (nameEl) nameEl.innerText = (name || unit) + ' (' + unit + ')';
@@ -2386,11 +2603,15 @@ function getUnitsNeedingPatch() {
         }
     });
 
-    // Always place PHP-FPM last in the queue so it never reloads while other services are being patched
+    // Always place Nginx and PHP-FPM last in the queue so they never restart mid-queue
     targets.sort((a, b) => {
-        const aIsPhp = getUnitFamilyKey(a) === 'php' ? 1 : 0;
-        const bIsPhp = getUnitFamilyKey(b) === 'php' ? 1 : 0;
-        return aIsPhp - bIsPhp;
+        const rank = u => {
+            const fam = getUnitFamilyKey(u);
+            if (fam === 'php') return 2;
+            if (fam === 'nginx') return 1;
+            return 0;
+        };
+        return rank(a) - rank(b);
     });
 
     return targets;
@@ -2464,6 +2685,13 @@ function setSingleRowBadgeStatus(unit, status, extraData) {
     } else if (status === 'failed') {
         if (badgeContainer) {
             badgeContainer.innerHTML = '<span class="pill" style="background:#3c181a;color:#f85149;border:1px solid #da3633">❌ Patch Failed</span>';
+        }
+    } else if (status === 'unpatched') {
+        if (badgeContainer) {
+            const verLabel = (extraData && extraData.installed_version) ? extraData.installed_version : 'installed';
+            badgeContainer.innerHTML = `<span class="pill" style="background:#3c181a;color:#f85149;border:1px solid #da3633;cursor:pointer"
+                onclick="openServicePatchModal('${secEscapeHtml(unit)}')"
+                title="Distro apt repo has no newer package than ${secEscapeHtml(verLabel)}">⚠️ Unpatched (${secEscapeHtml(verLabel.split('-')[0])})</span>`;
         }
     }
 }
@@ -2683,19 +2911,65 @@ if (patchForm) {
         })
         .then(data => {
             if (data && data.ok) {
+                if (data.report && typeof applySecurityReportSummary === 'function') {
+                    applySecurityReportSummary(data.report);
+                }
+                const unitSvc = data.report && Array.isArray(data.report.services)
+                    ? data.report.services.find(s => s.unit === unit)
+                    : null;
+                const stillHasPatch = unitSvc ? !!unitSvc.has_patch : false;
+
                 if (submitBtn) {
-                    submitBtn.innerHTML = '🛡️ Hardened & Patched!';
-                    submitBtn.style.background = '#238636';
+                    if (data.upgraded) {
+                        submitBtn.innerHTML = '🛡️ Upgraded on SD Card (' + secEscapeHtml(data.installed_version || '') + ')';
+                        submitBtn.style.background = '#238636';
+                    } else if (!stillHasPatch) {
+                        submitBtn.innerHTML = '🛡️ Hardened & Patched!';
+                        submitBtn.style.background = '#238636';
+                    } else {
+                        submitBtn.innerHTML = 'ℹ️ Repo at Latest (' + secEscapeHtml(data.installed_version || '') + ')';
+                        submitBtn.style.background = '#bb8009';
+                    }
                 }
                 if (unit) {
-                    setRowBadgeStatus(unit, 'patched', data);
-                    markAdvisoryCardFixed(unit);
+                    if (!stillHasPatch) {
+                        setRowBadgeStatus(unit, 'patched', data);
+                        markAdvisoryCardFixed(unit);
+                    } else {
+                        setRowBadgeStatus(unit, 'unpatched', data);
+                    }
                     recalculateSecurityMetrics();
                 }
-                setTimeout(() => {
-                    closeServicePatchModal();
-                    window.location.reload();
-                }, 800);
+                if (stillHasPatch && !data.upgraded) {
+                    const msgBox = document.getElementById('patchModalStatus');
+                    const diagBox = document.getElementById('patchModalDiag');
+                    let diagMsg = '';
+                    if (data.overlay_root) {
+                        diagMsg = '⚠️ <b>OverlayFS Read-Only Root:</b> Root filesystem is mounted as OverlayFS/RAM — SD card package changes will not persist across reboots.';
+                        if (msgBox) msgBox.innerText = '⚠️ OverlayFS RO Root';
+                    } else if (data.upstream_error || data.apt_error) {
+                        const errDetail = [data.apt_error, data.upstream_error].filter(Boolean).join(' | ');
+                        diagMsg = '⚠️ <b>Package Upgrade Blocked on Pi:</b> ' + secEscapeHtml(errDetail);
+                        if (msgBox) msgBox.innerText = '⚠️ Upgrade Blocked';
+                    } else {
+                        diagMsg = '⚠️ <b>No Newer Package Installed:</b> Installed version remains <code>' + secEscapeHtml(data.installed_version || 'installed') + '</code>. Check <code>sudo wtc-manage --patch-diagnose</code> on the Pi.';
+                        if (msgBox) msgBox.innerText = '⚠️ Apt at Latest (' + (data.installed_version || 'installed') + ')';
+                    }
+                    if (diagBox) {
+                        diagBox.innerHTML = diagMsg + '<div style="margin-top:8px"><button type="button" class="btn" style="padding:3px 10px;font-size:0.76rem" onclick="window.location.reload()">🔄 Refresh Page</button></div>';
+                        diagBox.style.display = 'block';
+                    }
+                    if (submitBtn) {
+                        submitBtn.disabled = false;
+                    }
+                } else {
+                    const famKey = getUnitFamilyKey(unit);
+                    const reloadDelay = (famKey === 'nginx' || famKey === 'php') ? 3200 : 900;
+                    setTimeout(() => {
+                        closeServicePatchModal();
+                        window.location.reload();
+                    }, reloadDelay);
+                }
             } else {
                 alert('Patch failed: ' + (data && data.error ? data.error : 'Unknown error'));
                 if (submitBtn) {
@@ -2716,6 +2990,9 @@ if (patchAllForm) {
     patchAllForm.addEventListener('submit', async function(e) {
         e.preventDefault();
         e.stopPropagation();
+        if (patchAllForm.dataset.running === '1') return;
+        patchAllForm.dataset.running = '1';
+        try {
 
         const csrfInput = patchAllForm.querySelector('input[name="csrf"]');
         const csrfToken = (csrfInput && csrfInput.value) ? csrfInput.value : '<?= h(csrf()) ?>';
@@ -2748,9 +3025,13 @@ if (patchAllForm) {
                 }
             });
             targets.sort((a, b) => {
-                const aIsPhp = getUnitFamilyKey(a) === 'php' ? 1 : 0;
-                const bIsPhp = getUnitFamilyKey(b) === 'php' ? 1 : 0;
-                return aIsPhp - bIsPhp;
+                const rank = u => {
+                    const fam = getUnitFamilyKey(u);
+                    if (fam === 'php') return 2;
+                    if (fam === 'nginx') return 1;
+                    return 0;
+                };
+                return rank(a) - rank(b);
             });
         }
 
@@ -2825,17 +3106,49 @@ if (patchAllForm) {
                 }
 
                 if (data && data.ok) {
-                    if (liveIcon) liveIcon.innerText = '✅';
-                    if (liveBadge) {
-                        liveBadge.style.background = '#1b4728';
-                        liveBadge.style.color = '#56d364';
-                        liveBadge.style.borderColor = '#238636';
-                        liveBadge.innerText = '🛡️ Hardened';
+                    if (data.report && typeof applySecurityReportSummary === 'function') {
+                        applySecurityReportSummary(data.report);
                     }
-                    if (liveItem) liveItem.style.borderColor = '#23863666';
-                    setRowBadgeStatus(unit, 'patched', data);
-                    markAdvisoryCardFixed(unit);
-                    patchedSuccessCount++;
+                    const unitSvc = data.report && Array.isArray(data.report.services)
+                        ? data.report.services.find(s => s.unit === unit)
+                        : null;
+                    const stillHasPatch = unitSvc ? !!unitSvc.has_patch : false;
+
+                    if (liveIcon) liveIcon.innerText = stillHasPatch ? '⚠️' : '✅';
+                    if (liveBadge) {
+                        if (!stillHasPatch) {
+                            liveBadge.style.background = '#1b4728';
+                            liveBadge.style.color = '#56d364';
+                            liveBadge.style.borderColor = '#238636';
+                            liveBadge.innerText = data.upgraded ? ('🛡️ Upgraded ' + (data.installed_version || '')) : '🛡️ Hardened';
+                            setRowBadgeStatus(unit, 'patched', data);
+                            markAdvisoryCardFixed(unit);
+                        } else {
+                            liveBadge.style.background = '#2b220d';
+                            liveBadge.style.color = '#e3b341';
+                            liveBadge.style.borderColor = '#bb8009';
+                            if (data.overlay_root) {
+                                liveBadge.innerText = '⚠️ OverlayFS RO Root';
+                                liveBadge.title = 'Root filesystem is OverlayFS (RAM) — changes do not persist across reboots';
+                            } else if (data.upstream_error || data.apt_error) {
+                                const errDetail = [data.apt_error, data.upstream_error].filter(Boolean).join(' | ');
+                                liveBadge.innerText = '⚠️ Upgrade Blocked (' + (data.installed_version || '') + ')';
+                                liveBadge.title = errDetail;
+                                if (liveItem) {
+                                    const errLine = document.createElement('div');
+                                    errLine.style.cssText = 'font-size:0.72rem;color:#e3b341;margin-top:4px;word-break:break-word;width:100%';
+                                    errLine.textContent = errDetail;
+                                    liveItem.style.flexWrap = 'wrap';
+                                    liveItem.appendChild(errLine);
+                                }
+                            } else {
+                                liveBadge.innerText = '⚠️ Apt at Latest (' + (data.installed_version || '') + ')';
+                            }
+                            setRowBadgeStatus(unit, 'unpatched', data);
+                        }
+                    }
+                    if (liveItem) liveItem.style.borderColor = stillHasPatch ? '#bb800966' : '#23863666';
+                    if (!stillHasPatch) patchedSuccessCount++;
                 } else {
                     if (liveIcon) liveIcon.innerText = '❌';
                     if (liveBadge) {
@@ -2866,7 +3179,9 @@ if (patchAllForm) {
             }
 
             recalculateSecurityMetrics();
-            await new Promise(r => setTimeout(r, 60));
+            const famKey = getUnitFamilyKey(unit);
+            const waitMs = (famKey === 'nginx' || famKey === 'php') ? 3200 : 80;
+            await new Promise(r => setTimeout(r, waitMs));
         }
 
         // Run final system-wide dist-upgrade & global configuration hardening sync
@@ -2894,15 +3209,18 @@ if (patchAllForm) {
                 if (m) allData = JSON.parse(m[0]);
             }
             if (allData && allData.ok) {
-                // Ensure all rows are marked patched after global patch-all succeeds
-                const rows = Array.from(document.querySelectorAll('tr.service-row'));
-                rows.forEach(r => {
-                    const u = r.getAttribute('data-unit');
-                    if (u) {
-                        setSingleRowBadgeStatus(u, 'patched');
-                        markAdvisoryCardFixed(u);
-                    }
-                });
+                if (allData.report && typeof applySecurityReportSummary === 'function') {
+                    applySecurityReportSummary(allData.report);
+                } else {
+                    const rows = Array.from(document.querySelectorAll('tr.service-row'));
+                    rows.forEach(r => {
+                        const u = r.getAttribute('data-unit');
+                        if (u) {
+                            setSingleRowBadgeStatus(u, 'patched');
+                            markAdvisoryCardFixed(u);
+                        }
+                    });
+                }
             }
         } catch (e) {
             console.warn('Final dist-upgrade verify warning:', e);
@@ -2912,24 +3230,560 @@ if (patchAllForm) {
         if (progressCounter) {
             progressCounter.innerText = `${patchedSuccessCount} / ${totalTargets} Patched (100%)`;
         }
+        const allPatched = patchedSuccessCount === totalTargets && totalTargets > 0;
         if (statusText) {
-            statusText.innerHTML = '🛡️ <b>Remediation Complete:</b> All services successfully patched and verified hardened.';
-            statusText.style.borderColor = '#238636';
+            if (allPatched) {
+                statusText.innerHTML = '🛡️ <b>Remediation Complete:</b> All services successfully patched and verified hardened.';
+                statusText.style.borderColor = '#238636';
+            } else {
+                statusText.innerHTML = `⚠️ <b>Remediation Finished:</b> ${patchedSuccessCount} of ${totalTargets} services resolved cleanly; remaining items reflect upstream distro limits or errors.`;
+                statusText.style.borderColor = '#bb8009';
+            }
         }
         if (completeBox) {
             completeBox.style.display = 'block';
         }
         const sumText = document.getElementById('patchSummaryText');
         if (sumText) {
-            sumText.innerText = `Successfully patched ${patchedSuccessCount} of ${totalTargets} services. All system services are running hardened configurations with zero downtime.`;
+            sumText.innerText = allPatched
+                ? `Successfully patched ${patchedSuccessCount} of ${totalTargets} services on the SD card. All system services are running hardened configurations.`
+                : `Completed ${patchedSuccessCount} of ${totalTargets} services cleanly on the SD card. Remaining services are already at the newest available apt release or reported errors above.`;
         }
         recalculateSecurityMetrics();
+        } finally {
+            patchAllForm.dataset.running = '0';
+        }
     });
+}
+
+function upgradeServiceToLatest(unit, name, btn) {
+    if (!unit) return;
+    const label = name || unit;
+    if (!confirm('Upgrade ' + label + ' (' + unit + ') to the latest available version?')) {
+        return;
+    }
+
+    const rowBtn = document.getElementById('btn-upgrade-' + unit);
+    const activeBtn = btn || rowBtn;
+    const origHtml = activeBtn ? activeBtn.innerHTML : '';
+    const origRowHtml = rowBtn ? rowBtn.innerHTML : '';
+
+    if (activeBtn) {
+        activeBtn.disabled = true;
+        activeBtn.innerHTML = '<span class="refresh-icon spinning">⏳</span> Upgrading...';
+    }
+    if (rowBtn && rowBtn !== activeBtn) {
+        rowBtn.disabled = true;
+        rowBtn.innerHTML = '<span class="refresh-icon spinning">⏳</span> Upgrading...';
+    }
+
+    const formData = new FormData();
+    formData.append('csrf', '<?= h(csrf()) ?>');
+    formData.append('action', 'service_upgrade');
+    formData.append('service', unit);
+    formData.append('is_ajax', '1');
+
+    fetch('/?p=services', {
+        method: 'POST',
+        body: formData,
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    })
+    .then(async res => {
+        const rawText = await res.text();
+        try {
+            return JSON.parse(rawText);
+        } catch (parseErr) {
+            const match = rawText.match(/\{[\s\S]*\}/);
+            if (match) return JSON.parse(match[0]);
+            throw new Error(rawText || 'Invalid JSON response');
+        }
+    })
+    .then(data => {
+        if (data && data.ok) {
+            if (data.report && typeof applySecurityReportSummary === 'function') {
+                applySecurityReportSummary(data.report);
+            }
+            const unitSvc = data.report && Array.isArray(data.report.services)
+                ? data.report.services.find(s => s.unit === unit)
+                : null;
+            const stillHasPatch = unitSvc ? !!unitSvc.has_patch : false;
+
+            if (!stillHasPatch) {
+                setRowBadgeStatus(unit, 'patched', data);
+                markAdvisoryCardFixed(unit);
+            } else {
+                setRowBadgeStatus(unit, 'unpatched', data);
+            }
+            recalculateSecurityMetrics();
+
+            const verTag = data.installed_version ? (' (' + secEscapeHtml(data.installed_version.split('-')[0]) + ')') : '';
+            const errDetail = [data.apt_error, data.upstream_error].filter(Boolean).join(' | ');
+            if (!data.upgraded && errDetail) {
+                if (activeBtn) { activeBtn.innerHTML = '⚠️ Blocked'; activeBtn.title = errDetail; }
+                if (rowBtn && rowBtn !== activeBtn) { rowBtn.innerHTML = '⚠️ Blocked'; rowBtn.title = errDetail; }
+                alert('Upgrade did not install a newer version for ' + unit + ':\n' + errDetail);
+            } else {
+                const doneText = data.upgraded ? ('✅ Upgraded' + verTag) : ('✅ Latest' + verTag);
+                if (activeBtn) activeBtn.innerHTML = doneText;
+                if (rowBtn && rowBtn !== activeBtn) rowBtn.innerHTML = doneText;
+            }
+
+            const famKey = getUnitFamilyKey(unit);
+            if (data.upgraded || famKey === 'nginx' || famKey === 'php') {
+                const reloadDelay = (famKey === 'nginx' || famKey === 'php') ? 3200 : 1200;
+                setTimeout(() => {
+                    window.location.reload();
+                }, reloadDelay);
+            } else {
+                setTimeout(() => {
+                    if (activeBtn) { activeBtn.disabled = false; activeBtn.innerHTML = origHtml; }
+                    if (rowBtn && rowBtn !== activeBtn) { rowBtn.disabled = false; rowBtn.innerHTML = origRowHtml; }
+                }, 2500);
+            }
+        } else {
+            const errMsg = (data && data.error) ? data.error : 'Unknown error';
+            alert('Upgrade failed for ' + unit + ': ' + errMsg);
+            if (activeBtn) { activeBtn.disabled = false; activeBtn.innerHTML = origHtml; }
+            if (rowBtn && rowBtn !== activeBtn) { rowBtn.disabled = false; rowBtn.innerHTML = origRowHtml; }
+        }
+    })
+    .catch(err => {
+        console.error('Service upgrade error:', err);
+        alert('Upgrade request failed for ' + unit + ': ' + (err.message || 'Network error'));
+        if (activeBtn) { activeBtn.disabled = false; activeBtn.innerHTML = origHtml; }
+        if (rowBtn && rowBtn !== activeBtn) { rowBtn.disabled = false; rowBtn.innerHTML = origRowHtml; }
+    });
+}
+
+/* ===================== Version selection (upgrade / downgrade / pin) ===================== */
+window._svcVer = { unit: '', name: '', data: null, busy: false };
+
+function svcVerParse(res) {
+    return res.text().then(raw => {
+        try { return JSON.parse(raw); } catch (e) {
+            const m = raw.match(/\{[\s\S]*\}/);
+            if (m) return JSON.parse(m[0]);
+            throw new Error(raw || 'Invalid JSON response');
+        }
+    });
+}
+
+function svcVerEnsureModal() {
+    let m = document.getElementById('serviceVersionsModal');
+    if (m) return m;
+    m = document.createElement('div');
+    m.id = 'serviceVersionsModal';
+    m.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(1,4,9,0.82);z-index:10000;align-items:center;justify-content:center';
+    m.innerHTML = '<div style="background:#0d1117;border:1px solid #30363d;border-radius:12px;width:min(880px,95vw);max-height:88vh;overflow:auto;padding:18px;box-shadow:0 12px 40px rgba(0,0,0,.6)">' +
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">' +
+        '<div><h3 style="margin:0;font-size:1.1rem">🔀 Service Versions</h3><code id="svcVerUnit" style="font-size:0.8rem;color:#79c0ff"></code></div>' +
+        '<button type="button" class="btn" style="padding:4px 10px;font-size:0.8rem" onclick="closeServiceVersionsModal()">✕ Close</button></div>' +
+        '<div id="svcVerBody" style="font-size:0.86rem;color:#c9d1d9"></div></div>';
+    m.addEventListener('click', e => { if (e.target === m) closeServiceVersionsModal(); });
+    document.body.appendChild(m);
+    return m;
+}
+
+function closeServiceVersionsModal() {
+    const m = document.getElementById('serviceVersionsModal');
+    if (m) m.style.display = 'none';
+}
+
+function openServiceVersionsModal(unit, name) {
+    const m = svcVerEnsureModal();
+    window._svcVer.unit = unit;
+    window._svcVer.name = name || unit;
+    document.getElementById('svcVerUnit').innerText = (name || unit) + ' (' + unit + ')';
+    m.style.display = 'flex';
+    svcVerLoad();
+}
+
+function svcVerLoad(keepResult, cb) {
+    const body = document.getElementById('svcVerBody');
+    if (!keepResult) body.innerHTML = '<div style="padding:20px;color:#8b949e">⏳ Loading available versions (apt)…</div>';
+    fetch('/?action=service_versions&service=' + encodeURIComponent(window._svcVer.unit))
+        .then(svcVerParse)
+        .then(data => {
+            window._svcVer.data = data;
+            svcVerRender(keepResult);
+            if (typeof cb === 'function') cb();
+        })
+        .catch(err => {
+            body.innerHTML = '<div style="color:#f85149;padding:12px">Could not load versions: ' + secEscapeHtml(err.message || String(err)) + '</div>';
+        });
+}
+
+function svcVerShort(v) {
+    return String(v || '').replace(/^[0-9]+:/, '').split('-')[0] || String(v || '');
+}
+
+function svcVerRender(keepResult) {
+    const d = window._svcVer.data;
+    const body = document.getElementById('svcVerBody');
+    const resultEl = document.getElementById('svcVerResult');
+    const savedResult = (keepResult && resultEl) ? resultEl.innerHTML : '';
+    if (!d || !d.ok) {
+        body.innerHTML = '<div style="color:#f85149;padding:12px">' + secEscapeHtml((d && d.error) || 'Unable to read versions') + '</div>';
+        return;
+    }
+    const e = secEscapeHtml;
+    let h = '';
+    h += '<div style="background:#090d13;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px">';
+    h += '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>Active version <b style="color:#e6edf3">(only one runs at a time)</b></span>';
+    h += '<span><code style="color:#79c0ff">' + e(d.package) + ' ' + e(d.installed_version) + '</code>';
+    if (d.pinned) h += ' <span class="pill" style="background:#2a1b3d;color:#d2a8ff;border:1px solid #a371f766">📌 pinned</span>';
+    h += '</span></div>';
+    h += '<div style="margin-top:8px;font-size:0.78rem;color:#8b949e">Packages are installed on the SD card; the service is then restarted so it loads from the SD card.';
+    if (d.overlay_root) h += ' <span style="color:#d29922">⚠️ Root filesystem is ' + e(d.root_fs) + ' - make sure the SD card is writable so the change persists.</span>';
+    h += '</div>';
+    if (d.pinned) {
+        h += '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span style="font-size:0.78rem;color:#8b949e">Pinned versions are skipped by Patch All and updates.</span>';
+        h += '<button type="button" class="btn" style="padding:3px 8px;font-size:0.75rem" onclick="svcVerUnpin()">Unpin (follow updates)</button></div>';
+    }
+    h += '</div>';
+
+    const vr = d.vendor_repo || {};
+    const ageS = d.lists_age_seconds;
+    const ageTxt = (ageS === null || ageS === undefined) ? 'unknown' :
+        (ageS < 3600 ? Math.round(ageS / 60) + ' min ago' : (ageS < 172800 ? Math.round(ageS / 3600) + ' h ago' : Math.round(ageS / 86400) + ' days ago'));
+    h += '<div style="background:#10161f;border:1px solid #388bfd66;border-radius:8px;padding:10px 12px;margin-bottom:12px">';
+    if (vr.name) {
+        if (vr.enabled) {
+            h += '<div style="margin-bottom:6px">📦 Vendor repository <b>' + e(vr.name) + '</b> is <span style="color:#3fb950">enabled</span>.</div>';
+        } else {
+            h += '<div style="margin-bottom:6px">📦 Newer and older releases (including other series) come from <b>' + e(vr.name) + '</b> (' + e(vr.url) + '). This adds a signed third-party APT repository to the system.</div>';
+            h += '<button type="button" class="btn" style="padding:3px 10px;font-size:0.78rem;border-color:#388bfd66;color:#58a6ff;margin-right:6px" onclick="svcVerEnableRepo()">➕ Add repository…</button>';
+        }
+    }
+    h += '<button type="button" class="btn" style="padding:3px 10px;font-size:0.78rem" onclick="svcVerRefresh()">🔄 Refresh package lists</button>';
+    h += ' <span style="font-size:0.75rem;color:#8b949e">Lists updated: ' + e(ageTxt) + '</span>';
+    if (d.family === 'php' && (d.known_series || []).length) {
+        h += '<div style="margin-top:6px;font-size:0.76rem;color:#8b949e">PHP series known to apt: ' + e(d.known_series.join(', ')) + '. A series that is not listed is not published for this OS release by the configured repositories.</div>';
+    }
+    h += '</div>';
+
+    h += '<div style="font-weight:600;margin:6px 0">Available versions</div>';
+    const list = d.versions || [];
+    if (!list.length) {
+        h += '<div style="color:#8b949e;padding:8px">No installable versions found. Run an apt update or add the vendor repository above.</div>';
+    } else {
+        h += '<div style="border:1px solid #30363d;border-radius:8px;overflow:hidden;margin-bottom:12px"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">';
+        list.forEach((r, i) => {
+            const cur = !!r.installed;
+            let tag = '';
+            if (cur) tag += '<span class="pill" style="background:#12261e;color:#3fb950;border:1px solid #2ea04366">● active</span> ';
+            if (r.direction === 'newer') tag += '<span class="pill" style="background:#10201a;color:#7ee787;border:1px solid #2ea04344">⬆️ newer</span> ';
+            if (r.direction === 'older') tag += '<span class="pill" style="background:#2b1d0e;color:#f2cc60;border:1px solid #d2992244">⬇️ older</span> ';
+            if (r.candidate) tag += '<span class="pill" style="background:#161b22;color:#79c0ff;border:1px solid #30363d">candidate</span> ';
+            if (r.built_locally) {
+                tag += '<span class="pill" style="background:#12261e;color:#7ee787;border:1px solid #2ea04366" title="Already compiled and installed in /opt/wtc-custom">📦 built</span> ';
+            }
+            if (r.source_type === 'source') {
+                if (!r.built_locally) tag += '<span class="pill" style="background:#1c1726;color:#d2a8ff;border:1px solid #a371f766" title="No APT release candidate for this version; build from raw source">no APT candidate</span> ';
+            } else if (r.apt_installable === false) {
+                tag += '<span class="pill" style="background:#2b1d0e;color:#f85149;border:1px solid #da363366" title="' + e(r.apt_error || 'Unmet APT dependencies') + '">APT unmet deps</span> ';
+            }
+            h += '<tr style="border-top:' + (i ? '1px solid #21262d' : '0') + '">';
+            h += '<td style="padding:8px 10px;min-width:220px;vertical-align:top">';
+            if (r.series) h += '<span style="color:#d2a8ff;font-weight:600">PHP ' + e(r.series) + '</span> ';
+            h += '<code style="color:#e6edf3;word-break:break-word">' + e(r.version) + '</code>';
+            h += '<div style="font-size:0.72rem;color:#8b949e;margin-top:3px;word-break:break-word">' + e((r.sources || []).join(' · ').substring(0, 110)) + '</div></td>';
+            h += '<td style="padding:8px 10px;vertical-align:top"><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start">' + tag + '</div></td>';
+            let actBtn = '';
+            const upv = r.upstream_version || r.version;
+            if (!cur) {
+                if (r.built_locally) {
+                    actBtn += '<button type="button" class="btn" style="padding:2px 8px;font-size:0.74rem;border-color:#2ea04366;color:#3fb950;margin-right:4px" onclick="svcVerActivateBuilt(\'' + e(upv) + '\')">Select</button>';
+                } else if (r.source_type === 'apt' && r.apt_installable !== false) {
+                    actBtn += '<button type="button" class="btn" style="padding:2px 8px;font-size:0.74rem;margin-right:4px" onclick="svcVerSelect(' + i + ')">Select</button>';
+                }
+                if (r.source_build_available) {
+                    actBtn += '<button type="button" class="btn" style="padding:2px 8px;font-size:0.74rem;border-color:#a371f766;color:#d2a8ff" onclick="svcVerSelectBuild(' + i + ')">' + (r.built_locally ? '🔨 Rebuild &amp; Select' : '🔨 Build') + '</button>';
+                }
+                if (!actBtn) {
+                    actBtn = '<span style="font-size:0.72rem;color:#8b949e" title="' + e(r.apt_error || '') + '">Unavailable</span>';
+                }
+            } else if (r.built_locally && r.source_build_available) {
+                actBtn = '<button type="button" class="btn" style="padding:2px 8px;font-size:0.74rem;border-color:#a371f766;color:#d2a8ff" onclick="svcVerSelectBuild(' + i + ')">🔨 Rebuild</button>';
+            }
+            h += '<td style="padding:6px 10px;text-align:right;white-space:nowrap">' + actBtn + '</td></tr>';
+        });
+        h += '</table></div>';
+    }
+    h += '<div id="svcVerConfirm"></div>';
+
+    if (d.restore_point && d.restore_point.version) {
+        h += '<div style="margin:8px 0;font-size:0.8rem;color:#8b949e">Previous version: <code>' + e(svcVerShort(d.restore_point.version)) + '</code> ';
+        h += '<button type="button" class="btn" style="padding:2px 8px;font-size:0.74rem" onclick="svcVerApply(\'' + e(d.restore_point.package || '') + '\', \'' + e(d.restore_point.version) + '\')">↩ Restore previous</button></div>';
+    }
+    if ((d.history || []).length) {
+        h += '<details style="margin-top:8px"><summary style="cursor:pointer;color:#8b949e;font-size:0.8rem">Version history</summary><div style="margin-top:6px;font-size:0.76rem;color:#8b949e">';
+        d.history.forEach(x => {
+            h += '<div style="padding:2px 0">' + e(x.ts || '') + ' - <b>' + e(x.action || '') + '</b> ' + (x.from ? e(svcVerShort(x.from)) + ' → ' + e(svcVerShort(x.to)) : '') + '</div>';
+        });
+        h += '</div></details>';
+    }
+    h += '<div id="svcVerResult" style="margin-top:12px">' + savedResult + '</div>';
+    body.innerHTML = h;
+}
+
+function svcVerSelect(i) {
+    const d = window._svcVer.data;
+    const r = (d.versions || [])[i];
+    if (!r) return;
+    const e = secEscapeHtml;
+    const down = r.direction === 'older';
+    let h = '<div style="border:1px solid ' + (down ? '#d2992266' : '#2ea04366') + ';background:#0b1017;border-radius:8px;padding:12px;margin-bottom:8px">';
+    h += '<div style="font-weight:600;margin-bottom:6px">' + (down ? '⬇️ Downgrade' : '⬆️ Upgrade') + ' to <code>' + e(svcVerShort(r.version)) + '</code>' + (r.series ? ' (PHP ' + e(r.series) + ')' : '') + '</div>';
+    h += '<ul style="margin:0 0 8px 18px;padding:0;font-size:0.8rem;color:#c9d1d9">';
+    h += '<li>Installs the exact version (and matching sibling packages) on the SD card, then restarts the service.</li>';
+    h += '<li>The version is <b>pinned</b> - Patch All / updates will not change it until you unpin.</li>';
+    h += '<li>If the install or restart fails, the previous version is restored automatically.</li>';
+    if (down) h += '<li style="color:#f2cc60">Downgrades can be incompatible with existing configuration or data.</li>';
+    if (d.backup_required) h += '<li style="color:#f2cc60">A full MariaDB backup is taken first (<code>/var/backups/wtc-mariadb</code>); the change is aborted if the backup fails.</li>';
+    if (r.series && d.package && r.package !== d.package) h += '<li>Switches the active PHP-FPM series; the old PHP-FPM unit is stopped and disabled.</li>';
+    if (d.family === 'nginx' || d.family === 'php') h += '<li>The web UI restarts briefly; this page re-checks automatically.</li>';
+    h += '</ul>';
+    h += '<div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn" onclick="document.getElementById(\'svcVerConfirm\').innerHTML=\'\'">Cancel</button>';
+    h += '<button type="button" class="btn-pri" style="background:#238636;border-color:#2ea043" onclick="svcVerApply(\'' + e(r.package) + '\', \'' + e(r.version) + '\')">Install this version</button></div></div>';
+    document.getElementById('svcVerConfirm').innerHTML = h;
+}
+
+function svcVerActivateBuilt(ver) {
+    if (window._svcVer.busy || !ver) return;
+    if (!confirm('Switch ' + window._svcVer.unit + ' to the already-built ' + ver + ' binary?')) return;
+    window._svcVer.busy = true;
+    const e = secEscapeHtml;
+    const before = svcVerGradeLetter();
+    svcVerSetResult('<div style="color:#3fb950">⏳ Activating pre-built ' + e(ver) + '…</div>');
+    svcVerPost({ action: 'service_activate_built', version: ver })
+        .then(res => {
+            if (!res || !res.ok) {
+                window._svcVer.busy = false;
+                svcVerSetResult('<div style="color:#f85149">❌ ' + e((res && res.error) || 'Failed to activate') + '</div>');
+                return;
+            }
+            svcVerSetResult('<div style="color:#3fb950">✅ ' + e(res.message) + '</div><div id="svcVerGrade" style="margin-top:8px;color:#8b949e">⏳ Re-grading loaded services…</div>');
+            const wait = res.restart_deferred ? 5500 : 800;
+            setTimeout(() => svcVerRegrade(window._svcVer.unit, before, res, 0), wait);
+        })
+        .catch(err => {
+            window._svcVer.busy = false;
+            svcVerSetResult('<div style="color:#f85149">' + e(err.message || String(err)) + '</div>');
+        });
+}
+
+function svcVerSelectBuild(i) {
+    const d = window._svcVer.data;
+    const r = (d.versions || [])[i];
+    if (!r) return;
+    const e = secEscapeHtml;
+    const upv = r.upstream_version || r.version;
+    let h = '<div style="border:1px solid #a371f766;background:#0b1017;border-radius:8px;padding:12px;margin-bottom:8px">';
+    h += '<div style="font-weight:600;margin-bottom:6px">🔨 Build <code>' + e(upv) + '</code> from raw source</div>';
+    h += '<ul style="margin:0 0 8px 18px;padding:0;font-size:0.8rem;color:#c9d1d9">';
+    if (r.apt_error) h += '<li style="color:#f2cc60">APT reason: <code>' + e(r.apt_error) + '</code></li>';
+    h += '<li>Downloads raw source from <code>' + e(r.tarball_url || '') + '</code></li>';
+    h += '<li>Compiles on this Pi (<code>make -j</code>) and installs to <code>/opt/wtc-custom/' + e(d.family) + '/' + e(upv) + '</code> on the SD card (~1–6 min).</li>';
+    h += '<li>Activates via a systemd drop-in so only this version runs, and pins it for CVE grading.</li>';
+    h += '<li>You can switch back to any APT version at any time.</li>';
+    h += '</ul>';
+    h += '<div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn" onclick="document.getElementById(\'svcVerConfirm\').innerHTML=\'\'">Cancel</button>';
+    h += '<button type="button" class="btn-pri" style="background:#6e40c9;border-color:#a371f7" onclick="svcVerStartBuild(\'' + e(upv) + '\', \'' + e(r.tarball_url || '') + '\')">Download &amp; Build</button></div></div>';
+    document.getElementById('svcVerConfirm').innerHTML = h;
+}
+
+function svcVerStartBuild(ver, url) {
+    if (window._svcVer.busy || !ver) return;
+    window._svcVer.busy = true;
+    const e = secEscapeHtml;
+    const before = svcVerGradeLetter();
+    const conf = document.getElementById('svcVerConfirm');
+    if (conf) conf.innerHTML = '';
+    svcVerSetResult('<div style="color:#d2a8ff">🔨 Starting source build for ' + e(ver) + '…</div>');
+    svcVerPost({ action: 'service_build_version', version: ver, tarball_url: url || '' })
+        .then(res => {
+            if (!res || !res.ok) {
+                window._svcVer.busy = false;
+                svcVerSetResult('<div style="color:#f85149">❌ ' + e((res && res.error) || 'Failed to start build') + '</div>');
+                return;
+            }
+            svcVerPollBuild(window._svcVer.unit, ver, before);
+        })
+        .catch(err => {
+            window._svcVer.busy = false;
+            svcVerSetResult('<div style="color:#f85149">' + e(err.message || String(err)) + '</div>');
+        });
+}
+
+function svcVerPollBuild(unit, ver, before) {
+    const e = secEscapeHtml;
+    fetch('/?action=service_build_status&service=' + encodeURIComponent(unit))
+        .then(svcVerParse)
+        .then(st => {
+            if (!st || !st.ok) {
+                setTimeout(() => svcVerPollBuild(unit, ver, before), 3000);
+                return;
+            }
+            const pct = st.percent || 0;
+            const logHtml = st.log_tail ? '<pre style="margin-top:8px;max-height:140px;overflow:auto;background:#010409;border:1px solid #30363d;padding:8px;border-radius:6px;font-size:0.72rem;color:#8b949e">' + e(st.log_tail) + '</pre>' : '';
+            if (st.state === 'running') {
+                svcVerSetResult('<div style="color:#d2a8ff">⏳ [' + pct + '%] ' + e(st.message || 'Building…') + '</div>' + logHtml);
+                setTimeout(() => svcVerPollBuild(unit, ver, before), 2500);
+            } else if (st.state === 'done') {
+                svcVerSetResult('<div style="color:#3fb950">✅ ' + e(st.message || ('Built ' + ver)) + '</div><div id="svcVerGrade" style="margin-top:8px;color:#8b949e">⏳ Re-grading loaded services…</div>' + logHtml);
+                setTimeout(() => svcVerRegrade(unit, before, { installed_version: ver }, 0), 3000);
+            } else {
+                window._svcVer.busy = false;
+                svcVerSetResult('<div style="color:#f85149;border:1px solid #da363366;border-radius:8px;padding:10px">❌ ' + e(st.error || st.message || 'Build failed') + '</div>' + logHtml);
+            }
+        })
+        .catch(() => setTimeout(() => svcVerPollBuild(unit, ver, before), 3000));
+}
+
+function svcVerPost(params) {
+    const fd = new FormData();
+    fd.append('csrf', '<?= h(csrf()) ?>');
+    fd.append('is_ajax', '1');
+    fd.append('service', window._svcVer.unit);
+    Object.keys(params).forEach(k => fd.append(k, params[k]));
+    return fetch('/?p=services', { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then(svcVerParse);
+}
+
+function svcVerSetResult(html) {
+    const el = document.getElementById('svcVerResult');
+    if (el) el.innerHTML = html;
+}
+
+function svcVerEnableRepo() {
+    const vr = (window._svcVer.data && window._svcVer.data.vendor_repo) || {};
+    if (!confirm('Add the third-party APT repository "' + (vr.name || '') + '" to this system?\n' + (vr.url || ''))) return;
+    svcVerSetResult('<div style="color:#8b949e">⏳ Adding repository and refreshing package lists…</div>');
+    svcVerPost({ action: 'service_enable_repo' }).then(res => {
+        if (res && res.ok) { svcVerLoad(); }
+        else svcVerSetResult('<div style="color:#f85149">' + secEscapeHtml((res && res.error) || 'Failed') + '</div>');
+    }).catch(err => svcVerSetResult('<div style="color:#f85149">' + secEscapeHtml(err.message || String(err)) + '</div>'));
+}
+
+function svcVerRefresh() {
+    svcVerSetResult('<div style="color:#8b949e">⏳ Running apt-get update… (can take up to a minute on a Pi)</div>');
+    svcVerPost({ action: 'service_refresh_lists' }).then(res => {
+        const errs = (res && res.update_errors) || [];
+        const diag = (res && res.diagnostics) || [];
+        svcVerLoad(true, () => {
+            svcVerSetResult((errs.length
+                ? '<div style="color:#d29922;font-size:0.8rem">⚠️ apt reported:<br><code style="white-space:pre-wrap">' + secEscapeHtml(errs.join('\n')) + '</code></div>'
+                : '<div style="color:#3fb950;font-size:0.8rem">✅ Package lists refreshed.</div>') +
+                (diag.length ? '<div style="margin-top:6px;font-size:0.76rem;color:#8b949e">Diagnostics:<br><code style="white-space:pre-wrap">' + secEscapeHtml(diag.join('\n')) + '</code></div>' : ''));
+        });
+    }).catch(err => svcVerSetResult('<div style="color:#f85149">' + secEscapeHtml(err.message || String(err)) + '</div>'));
+}
+
+function svcVerUnpin() {
+    if (!confirm('Release the version pin? The service will follow normal updates and Patch All again.')) return;
+    svcVerPost({ action: 'service_unpin' }).then(res => {
+        if (res && res.ok) { svcVerLoad(); setTimeout(() => window.location.reload(), 1500); }
+        else svcVerSetResult('<div style="color:#f85149">' + secEscapeHtml((res && res.error) || 'Failed') + '</div>');
+    }).catch(err => svcVerSetResult('<div style="color:#f85149">' + secEscapeHtml(err.message || String(err)) + '</div>'));
+}
+
+function svcVerGradeLetter() {
+    const el = document.getElementById('secGradeLetter');
+    return el ? el.innerText.trim() : '?';
+}
+
+function svcVerApply(pkg, version) {
+    if (window._svcVer.busy || !version) return;
+    window._svcVer.busy = true;
+    const e = secEscapeHtml;
+    const before = svcVerGradeLetter();
+    const conf = document.getElementById('svcVerConfirm');
+    if (conf) conf.innerHTML = '';
+    svcVerSetResult('<div style="color:#8b949e">⏳ Installing ' + e(svcVerShort(version)) + ' on the SD card and restarting the service… this can take several minutes on a Pi. Do not close this window.</div>');
+    svcVerPost({ action: 'service_set_version', version: version, package: pkg || '' })
+        .then(res => {
+            if (!res || !res.ok) {
+                window._svcVer.busy = false;
+                svcVerSetResult('<div style="color:#f85149;border:1px solid #da363366;border-radius:8px;padding:10px">❌ ' + e((res && res.error) || 'Version change failed') + '</div>');
+                return;
+            }
+            if (!res.changed) {
+                window._svcVer.busy = false;
+                svcVerSetResult('<div style="color:#3fb950">✅ ' + e(res.message || 'Already on this version') + '</div>');
+                return;
+            }
+            svcVerSetResult('<div style="color:#3fb950">✅ ' + e(res.message) + '</div><div id="svcVerGrade" style="margin-top:8px;color:#8b949e">⏳ Re-grading loaded services…</div>');
+            const wait = res.restart_deferred ? 5500 : 800;
+            setTimeout(() => svcVerRegrade(res.unit || window._svcVer.unit, before, res, 0), wait);
+        })
+        .catch(err => {
+            window._svcVer.busy = false;
+            svcVerSetResult('<div style="color:#f85149">Request failed: ' + e(err.message || String(err)) + '. The change may still be in progress - reload this page in a minute.</div>');
+        });
+}
+
+function svcVerRegrade(unit, before, res, attempt) {
+    const e = secEscapeHtml;
+    fetch('/?action=cve_check&unit=' + encodeURIComponent(unit) + '&version=installed&force=1')
+        .then(svcVerParse)
+        .then(data => {
+            window._svcVer.busy = false;
+            const g = document.getElementById('svcVerGrade');
+            const rep = data && data.report;
+            if (rep && typeof applySecurityReportSummary === 'function') applySecurityReportSummary(rep);
+            const after = rep && rep.grade ? rep.grade : svcVerGradeLetter();
+            const col = (rep && rep.grade_color) || '#58a6ff';
+            const pend = data && typeof data.vulnerabilities_count === 'number' ? data.vulnerabilities_count : '?';
+            if (g) g.innerHTML = '<div style="border:1px solid ' + col + '66;border-radius:8px;padding:10px;background:#0b1017">' +
+                '<b>Grade against loaded services:</b> <span style="font-size:1.1rem">' + e(before) + ' → <b style="color:' + col + '">' + e(after) + '</b></span>' +
+                (rep && rep.grade_label ? ' <span style="color:#8b949e">(' + e(rep.grade_label) + ')</span>' : '') +
+                '<div style="font-size:0.8rem;color:#8b949e;margin-top:4px">' + e(unit) + ' now reports ' + e(String(pend)) + ' pending CVE(s) on ' + e(svcVerShort(res.installed_version)) + '.</div>' +
+                '<div style="margin-top:8px"><button type="button" class="btn" onclick="window.location.reload()">Reload page</button></div></div>';
+            svcVerLoad(true);
+        })
+        .catch(() => {
+            if (attempt < 6) {
+                setTimeout(() => svcVerRegrade(unit, before, res, attempt + 1), 2500);
+            } else {
+                window._svcVer.busy = false;
+                const g = document.getElementById('svcVerGrade');
+                if (g) g.innerHTML = '<span style="color:#d29922">Could not re-grade automatically - press Scan Vulnerabilities after the services finish restarting.</span> <button type="button" class="btn" onclick="window.location.reload()">Reload page</button>';
+            }
+        });
+}
+
+function repairServiceUnit(unit, name, btn) {
+    if (!unit || !confirm('Diagnose and repair ' + (name || unit) + ' (' + unit + ')?')) return;
+    const orig = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Repairing…'; }
+    const fd = new FormData();
+    fd.append('csrf', '<?= h(csrf()) ?>');
+    fd.append('action', 'service_repair');
+    fd.append('service', unit);
+    fd.append('is_ajax', '1');
+    fetch('/?p=services', { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+        .then(svcVerParse)
+        .then(res => {
+            if (res && res.ok) {
+                const steps = (res.actions || []).length ? ('\n\nActions:\n- ' + res.actions.join('\n- ')) : '';
+                alert((res.message || 'Repaired') + steps);
+                window.location.reload();
+            } else {
+                const log = (res && res.log_tail) ? ('\n\nRecent logs:\n' + res.log_tail) : '';
+                alert('Repair failed for ' + unit + ': ' + ((res && res.error) || 'Unknown error') + log);
+                if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+            }
+        })
+        .catch(err => {
+            alert('Repair request failed: ' + (err.message || err));
+            if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+        });
 }
 
 // Close modal on escape
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+        closeServiceVersionsModal();
         closeJournalModal();
         closeServicePatchModal();
         closePatchAllModal();

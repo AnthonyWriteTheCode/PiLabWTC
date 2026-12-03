@@ -162,27 +162,6 @@ if (!empty($sites)) {
         </div>
     </div>
 
-    <!-- Active Build Banner (if running) -->
-    <?php if (!empty($buildJob['busy'])): ?>
-        <div class="card" style="border-color:#388bfd;background:#0d1b2a;margin-bottom:16px">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                <h4 style="color:#79c0ff;margin:0">🔨 Background Build in Progress (<?= h($buildJob['site'] ?? $selectedSiteName) ?>)...</h4>
-                <span class="pill ok">Building in RAM</span>
-            </div>
-            <pre style="background:#050a10;color:#7ee787;padding:12px;border-radius:4px;max-height:160px;overflow-y:auto;font-size:0.78rem;font-family:monospace;white-space:pre-wrap"><?= h($buildJob['log'] ?? 'Executing build...') ?></pre>
-            <small style="color:#8b949e">Auto-refreshing until build completes...</small>
-            <script>
-                setTimeout(() => {
-                    if (window.wtcSpa) {
-                        window.wtcSpa.navigateTo('/?p=stack_manager&site=<?= urlencode($selectedSiteName) ?>', false);
-                    } else {
-                        location.reload();
-                    }
-                }, 3000);
-            </script>
-        </div>
-    <?php endif; ?>
-
     <!-- Two-column row: Stack Selection & Build Runner -->
     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(460px, 1fr));gap:16px;margin-bottom:16px">
 
@@ -303,6 +282,33 @@ if (!empty($sites)) {
                         <button class="btn" title="Run Composer dependency install">📦 composer install</button>
                     </form>
 
+                    <form method="post" style="display:inline" onsubmit="return confirm('Run composer update for <?= h($selectedSiteName) ?>? This may upgrade dependency versions.')">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="build">
+                        <input type="hidden" name="site" value="<?= h($selectedSiteName) ?>">
+                        <input type="hidden" name="cmd" value="composer update --no-dev --optimize-autoloader">
+                        <input type="hidden" name="back" value="stack_manager&site=<?= urlencode($selectedSiteName) ?>">
+                        <button class="btn" title="Update Composer dependencies to latest allowed versions">⬆️ composer update</button>
+                    </form>
+
+                    <form method="post" style="display:inline" onsubmit="return confirm('Update Laravel framework (laravel/framework and its dependencies) for <?= h($selectedSiteName) ?>?')">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="build">
+                        <input type="hidden" name="site" value="<?= h($selectedSiteName) ?>">
+                        <input type="hidden" name="cmd" value="composer update laravel/framework --with-all-dependencies --no-dev --optimize-autoloader">
+                        <input type="hidden" name="back" value="stack_manager&site=<?= urlencode($selectedSiteName) ?>">
+                        <button class="btn" title="Update laravel/framework within the version range allowed by composer.json">🚀 update laravel</button>
+                    </form>
+
+                    <form method="post" style="display:inline" onsubmit="return confirm('Delete composer.lock and vendor/ for <?= h($selectedSiteName) ?> and re-resolve ALL dependencies from composer.json? Versions may change. Continue?')">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="build">
+                        <input type="hidden" name="site" value="<?= h($selectedSiteName) ?>">
+                        <input type="hidden" name="cmd" value="rm -f composer.lock && rm -rf vendor && composer update --no-dev --optimize-autoloader">
+                        <input type="hidden" name="back" value="stack_manager&site=<?= urlencode($selectedSiteName) ?>">
+                        <button class="btn" title="Remove composer.lock and vendor/, then resolve and install fresh dependencies">🧹 reset lock &amp; reinstall</button>
+                    </form>
+
                     <form method="post" style="display:inline">
                         <?= csrf_field() ?>
                         <input type="hidden" name="action" value="build">
@@ -313,26 +319,114 @@ if (!empty($sites)) {
                     </form>
                 </div>
 
+                <!-- Diagnostics (read-only commands; output appears in the terminal below) -->
+                <div style="margin:2px 0 6px;color:#8b949e;font-size:0.75rem">Diagnostics</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+                    <?php
+                    $diagCmds = [
+                        ['🐘 php version', 'php_version', 'Show the PHP version used for builds'],
+                        ['🅻 laravel version', 'laravel_ver', 'Show the installed Laravel version'],
+                        ['📋 laravel/framework info', 'laravel_info', 'Show the installed laravel/framework version and details'],
+                        ['📦 installed packages', 'pkg_direct', 'List direct dependencies and their installed versions'],
+                        ['🕓 outdated', 'pkg_outdated', 'Show direct dependencies with newer versions available'],
+                        ['✅ composer validate', 'comp_validate', 'Validate composer.json and check composer.lock is in sync'],
+                        ['🩺 composer diagnose', 'comp_diagnose', 'Run Composer environment diagnostics'],
+                        ['🔌 php extensions', 'php_modules', 'List loaded PHP extensions'],
+                    ];
+                    foreach ($diagCmds as [$dLabel, $dKey, $dTitle]): ?>
+                        <form method="post" style="display:inline">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="action" value="site_run">
+                            <input type="hidden" name="site" value="<?= h($selectedSiteName) ?>">
+                            <input type="hidden" name="diag" value="<?= h($dKey) ?>">
+                            <input type="hidden" name="back" value="stack_manager&site=<?= urlencode($selectedSiteName) ?>">
+                            <button class="btn" title="<?= h($dTitle) ?>"><?= h($dLabel) ?></button>
+                        </form>
+                    <?php endforeach; ?>
+                </div>
+
                 <!-- Custom Build Command Form -->
-                <form method="post" style="display:flex;gap:8px;margin-bottom:14px">
+                <form method="post" style="display:flex;gap:8px;margin-bottom:14px;align-items:center;flex-wrap:wrap">
                     <?= csrf_field() ?>
-                    <input type="hidden" name="action" value="build">
+                    <input type="hidden" name="action" value="site_run">
                     <input type="hidden" name="site" value="<?= h($selectedSiteName) ?>">
                     <input type="hidden" name="back" value="stack_manager&site=<?= urlencode($selectedSiteName) ?>">
                     <input type="text" name="cmd" placeholder="Custom command (e.g. npm ci && npm run build:prod)"
                         style="flex:1;background:#0d1117;border:1px solid #30363d;color:#e6edf3;padding:6px 10px;border-radius:4px;font-size:0.84rem;font-family:monospace">
+                    <label style="color:#8b949e;font-size:0.78rem;white-space:nowrap" title="Repack the site archive after the command succeeds (use for composer/artisan commands that change files)"><input type="checkbox" name="save" value="1"> save changes to package</label>
                     <button type="submit" class="btn-pri" style="font-size:0.84rem">Run Command</button>
                 </form>
 
                 <!-- Build Terminal / Output Window -->
-                <?php if (!empty($buildJob['log'])): ?>
-                    <div style="margin-top:6px">
-                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-                            <small style="color:#8b949e;font-size:0.75rem">Terminal Output:</small>
-                        </div>
-                        <pre style="background:#050a10;color:#7ee787;padding:12px;border-radius:4px;max-height:160px;overflow-y:auto;font-size:0.76rem;font-family:monospace;white-space:pre-wrap;border:1px solid #1c2128;margin:0"><?= h($buildJob['log']) ?></pre>
+                <div id="smTermWrap" style="margin-top:6px;<?= empty($buildJob['log']) ? 'display:none' : '' ?>">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                        <small style="color:#8b949e;font-size:0.75rem">Terminal Output: <span id="smTermStatus" style="color:#79c0ff"><?= !empty($buildJob['busy']) ? '🔨 running…' : '' ?></span></small>
                     </div>
-                <?php endif; ?>
+                    <pre id="smTerm" style="background:#050a10;color:#7ee787;padding:12px;border-radius:4px;max-height:260px;overflow-y:auto;font-size:0.76rem;font-family:monospace;white-space:pre-wrap;border:1px solid #1c2128;margin:0"><?= h($buildJob['log'] ?? '') ?></pre>
+                </div>
+                <script>
+                (function () {
+                    var term = document.getElementById('smTerm');
+                    if (!term) return;
+                    var wrap = document.getElementById('smTermWrap');
+                    var status = document.getElementById('smTermStatus');
+                    if (window.__smPollTimer) { clearTimeout(window.__smPollTimer); window.__smPollTimer = null; }
+
+                    function render(d) {
+                        if (!d) return;
+                        var log = d.log || '';
+                        if (log !== '') wrap.style.display = '';
+                        if (term.textContent !== log) {
+                            var atBottom = term.scrollTop + term.clientHeight >= term.scrollHeight - 20;
+                            term.textContent = log;
+                            if (atBottom || d.busy) term.scrollTop = term.scrollHeight;
+                        }
+                        status.textContent = d.busy ? '🔨 running…' : '';
+                    }
+                    function poll() {
+                        window.__smPollTimer = null;
+                        if (!document.getElementById('smTerm')) return; // navigated away
+                        fetch('/?action=site_build_status', { headers: { 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'same-origin' })
+                            .then(function (r) { return r.json(); })
+                            .then(function (d) {
+                                render(d);
+                                if (d && d.busy) window.__smPollTimer = setTimeout(poll, 1500);
+                            })
+                            .catch(function () { window.__smPollTimer = setTimeout(poll, 4000); });
+                    }
+
+                    // Run build forms in place (no page navigation); only the terminal updates.
+                    document.querySelectorAll('form').forEach(function (form) {
+                        var a = form.querySelector('input[name="action"]');
+                        if (!a || (a.value !== 'build' && a.value !== 'site_run') || form.dataset.smBound) return;
+                        form.dataset.smBound = '1';
+                        form.addEventListener('submit', function (e) {
+                            if (e.defaultPrevented) return; // confirm() was cancelled
+                            e.preventDefault(); // also stops the global SPA handler
+                            var btns = form.querySelectorAll('button');
+                            btns.forEach(function (b) { b.disabled = true; });
+                            status.textContent = '⏳ starting…';
+                            wrap.style.display = '';
+                            fetch('/', { method: 'POST', body: new FormData(form), credentials: 'same-origin',
+                                         headers: { 'X-Requested-With': 'SPA', 'Accept': 'application/json' } })
+                                .then(function (r) { return r.json().catch(function () { return null; }); })
+                                .then(function (d) {
+                                    if (d && d.flash && window.wtcSpa) window.wtcSpa.showFlash(d.flash.type, d.flash.msg);
+                                    var txt = form.querySelector('input[type="text"][name="cmd"]');
+                                    if (txt) txt.value = '';
+                                    if (window.__smPollTimer) clearTimeout(window.__smPollTimer);
+                                    window.__smPollTimer = setTimeout(poll, 800);
+                                })
+                                .catch(function (err) {
+                                    if (window.wtcSpa) window.wtcSpa.showFlash('err', 'Action failed: ' + (err.message || 'network error'));
+                                })
+                                .finally(function () { btns.forEach(function (b) { b.disabled = false; }); });
+                        });
+                    });
+
+                    <?php if (!empty($buildJob['busy'])): ?>window.__smPollTimer = setTimeout(poll, 1500);<?php endif; ?>
+                })();
+                </script>
             </div>
 
             <!-- Dedicated Port Configuration Card -->

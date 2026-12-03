@@ -26,7 +26,12 @@ cp -r "$SRC/ui/"* /opt/wtc-web/ui/
 chmod -R u=rwX,go=rX /opt/wtc-web/ui
 
 # 3. Ensure staging & spooling directories exist with proper permissions on physical disk & RAM
-mkdir -p /var/tmp/wtc-staging /var/tmp/nginx-body /mnt/ramdisk/php-tmp /mnt/ramdisk/dropbox /mnt/ramdisk/rejected
+mkdir -p /var/lib/wtc-web/sessions /var/tmp/wtc-staging /var/tmp/nginx-body /mnt/ramdisk/php-tmp /mnt/ramdisk/dropbox /mnt/ramdisk/rejected
+chown wtc-ui:wtc-ui /var/lib/wtc-web/sessions 2>/dev/null || true
+chmod 0700 /var/lib/wtc-web/sessions 2>/dev/null || true
+chown root:wtc-ui /var/lib/wtc-web 2>/dev/null || true
+chmod 0775 /var/lib/wtc-web 2>/dev/null || true
+chmod 0666 /var/lib/wtc-web/security_intel.db /var/lib/wtc-web/security_scan.json /var/lib/wtc-web/applied_patches.json 2>/dev/null || true
 chmod 1777 /var/tmp/wtc-staging /var/tmp/nginx-body /mnt/ramdisk/php-tmp 2>/dev/null || true
 chown -R www-data:www-data /var/tmp/nginx-body /var/tmp/wtc-staging 2>/dev/null || true
 
@@ -193,6 +198,8 @@ server {
         fastcgi_param HTTP_X_FORWARDED_PROTO $scheme;
         fastcgi_param HTTP_X_FORWARDED_HOST $http_host;
         fastcgi_pass unix:/run/php/wtc-site.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_connect_timeout 3600s;
         fastcgi_read_timeout 3600s;
         fastcgi_send_timeout 3600s;
@@ -202,11 +209,11 @@ EOF
 
 # Ensure self-signed TLS certificate exists for Management UI HTTPS (port 4486)
 UI_SSL_DIR="/etc/ssl/wtc-ui"
-if [ ! -f "$UI_SSL_DIR/wtc-ui.crt" ] || [ ! -f "$UI_SSL_DIR/wtc-ui.key" ]; then
+if [ ! -f "$UI_SSL_DIR/wtc-ui.crt" ] || [ ! -f "$UI_SSL_DIR/wtc-ui.key" ] || ! openssl x509 -in "$UI_SSL_DIR/wtc-ui.crt" -noout -text 2>/dev/null | grep -q '\*\.pilabwtc\.local'; then
   mkdir -p "$UI_SSL_DIR"
   HOST_NOW="$(hostname -s 2>/dev/null || echo pilabwtc)"
   IP_NOW="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  SAN_LIST="DNS:pilabwtc.local,DNS:${HOST_NOW}.local,DNS:localhost,IP:127.0.0.1"
+  SAN_LIST="DNS:pilabwtc.local,DNS:*.pilabwtc.local,DNS:${HOST_NOW}.local,DNS:*.${HOST_NOW}.local,DNS:localhost,IP:127.0.0.1"
   [ -n "$IP_NOW" ] && SAN_LIST="${SAN_LIST},IP:${IP_NOW}"
   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
     -keyout "$UI_SSL_DIR/wtc-ui.key" \
@@ -266,6 +273,8 @@ server {
         fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
         fastcgi_param DOCUMENT_ROOT $realpath_root;
         fastcgi_pass unix:/run/php/wtc-ui.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_connect_timeout 3600s;
         fastcgi_read_timeout 3600s;
         fastcgi_send_timeout 3600s;
@@ -315,6 +324,8 @@ server {
         fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
         fastcgi_param DOCUMENT_ROOT $realpath_root;
         fastcgi_pass unix:/run/php/wtc-ui.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_connect_timeout 3600s;
         fastcgi_read_timeout 3600s;
         fastcgi_send_timeout 3600s;
@@ -560,9 +571,35 @@ Requires=wtc-ramdisk.service
 After=wtc-ramdisk.service network.target
 EOF
 
+cat > /etc/systemd/system/wtc-cve-scan.service <<'EOF'
+[Unit]
+Description=WTC Background CVE Library & Code Security Worker
+After=wtc-ramdisk.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/wtc-manage --security-scan 1
+EOF
+
+cat > /etc/systemd/system/wtc-cve-scan.timer <<'EOF'
+[Unit]
+Description=Periodic Background CVE & Code Vulnerability Scan Timer
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
 systemctl daemon-reload
-systemctl enable wtc-network.service
+systemctl enable wtc-network.service wtc-cve-scan.timer
 systemctl restart wtc-network.service || true
+systemctl start wtc-cve-scan.timer 2>/dev/null || true
 
 echo "==> Optimizing boot performance & eliminating wait-online stalls"
 # Disable wait-online services that stall boot for 60-120s if Wi-Fi associates slowly or Ethernet is unplugged
@@ -590,11 +627,25 @@ bind-address = 127.0.0.1
 EOF
 chmod 0644 /etc/mysql/mariadb.conf.d/99-wtc-bind.cnf 2>/dev/null || true
 [ -d /etc/mysql/conf.d ] && cp -f /etc/mysql/mariadb.conf.d/99-wtc-bind.cnf /etc/mysql/conf.d/99-wtc-bind.cnf 2>/dev/null || true
-systemctl restart mariadb 2>/dev/null || systemctl restart mysql 2>/dev/null || true
+if ! systemctl restart mariadb 2>/dev/null && ! systemctl restart mysql 2>/dev/null; then
+  if ls /etc/mysql/mariadb.conf.d/provider_*.cnf >/dev/null 2>&1; then
+    echo "    Disabling mismatched MariaDB provider_*.cnf plugin configs and retrying..."
+    for pcnf in /etc/mysql/mariadb.conf.d/provider_*.cnf; do
+      [ -f "$pcnf" ] && mv -f "$pcnf" "${pcnf}.disabled" 2>/dev/null || true
+    done
+    systemctl restart mariadb 2>/dev/null || systemctl restart mysql 2>/dev/null || true
+  fi
+fi
 /usr/local/bin/wtc-manage --server-tune
 /usr/local/bin/wtc-manage --reload-ui
 /usr/local/bin/wtc-manage --rescan-stack >/dev/null 2>&1 || true
 /usr/local/bin/wtc-manage --rescan-sites >/dev/null 2>&1 || true
+echo "==> Syncing CVE threat intelligence..."
+if command -v timeout >/dev/null 2>&1; then
+  timeout 45 /usr/local/bin/wtc-manage --cve-sync >/dev/null 2>&1 || true
+else
+  /usr/local/bin/wtc-manage --cve-sync >/dev/null 2>&1 || true
+fi
 
 # 5. Verify backend responsiveness
 echo "==> Available Sites in Repository:"

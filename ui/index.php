@@ -43,6 +43,32 @@ function wtc(array $args, ?string $stdin = null): array
     return [proc_close($p), (string) $out, trim((string) $err)];
 }
 
+/**
+ * Runs a `wtc-manage --service ...` command that prints one JSON object and returns it as an array.
+ * Falls back to {ok:false,error} so callers can always json_encode the result.
+ */
+function wtc_service_json(array $args): array
+{
+    [$rc, $out, $err] = wtc($args);
+    $res = json_decode(trim($out), true);
+    if (!is_array($res)) {
+        foreach (array_reverse(preg_split('/\r?\n/', trim($out)) ?: []) as $ln) {
+            $ln = trim($ln);
+            if ($ln !== '' && str_starts_with($ln, '{')) {
+                $decoded = json_decode($ln, true);
+                if (is_array($decoded)) { $res = $decoded; break; }
+            }
+        }
+    }
+    if (!is_array($res)) {
+        return ['ok' => false, 'error' => $err !== '' ? $err : ($out !== '' ? trim($out) : 'Backend returned no data')];
+    }
+    if ($rc !== 0 && !isset($res['ok'])) {
+        $res['ok'] = false;
+    }
+    return $res;
+}
+
 function wj(string $view, bool $forceFresh = false): array
 {
     static $cache = [];
@@ -65,6 +91,20 @@ function is_spa_request(): bool
     return (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'spa')
         || (isset($_GET['spa']) && $_GET['spa'] === '1');
 }
+function page_url(string $page): string
+{
+    if (str_starts_with($page, '/')) {
+        return $page;
+    }
+    // Allow "page&key=value" so tabs can return to a sub-view (e.g. stack_manager&site=foo)
+    $extra = '';
+    $amp = strpos($page, '&');
+    if ($amp !== false) {
+        $extra = '&' . substr($page, $amp + 1);
+        $page = substr($page, 0, $amp);
+    }
+    return '/?p=' . urlencode($page) . $extra;
+}
 function go(string $page): never
 {
     $flash = $_SESSION['flash'] ?? null;
@@ -77,7 +117,7 @@ function go(string $page): never
         echo json_encode([
             'ok' => true,
             'page' => $page,
-            'redirect' => str_starts_with($page, '/') ? $page : ('/?p=' . urlencode($page)),
+            'redirect' => page_url($page),
             'flash' => $flash ? ['type' => $flash[0], 'msg' => $flash[1]] : null
         ]);
         if (function_exists('fastcgi_finish_request')) {
@@ -85,7 +125,7 @@ function go(string $page): never
         }
         exit;
     }
-    header('Location: ' . (str_starts_with($page, '/') ? $page : ('/?p=' . urlencode($page))));
+    header('Location: ' . page_url($page));
     if (function_exists('fastcgi_finish_request')) {
         fastcgi_finish_request();
     }
@@ -623,6 +663,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $a = (string) ($_POST['action'] ?? '');
     $site = (string) ($_POST['site'] ?? '');
     $back = (string) ($_POST['back'] ?? 'dashboard');
+    $isAjax = !empty($_POST['is_ajax']) || (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest');
 
     switch ($a) {
         case 'activate':
@@ -640,14 +681,64 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'set_primary':
             valid_site($site) ? backend_msg(wtc(['--set', $site]), "Primary active site set to '$site'") : flash('err', 'Bad site name');
             go($back);
-        case 'build':
-            $cmd = trim((string) ($_POST['cmd'] ?? ''));
-            if ($cmd !== '') {
-                valid_site($site) ? backend_msg(wtc(['--build', $site, $cmd]), "Build job started: $cmd") : flash('err', 'Bad site name');
+        case 'site_run':
+            // Read-only diagnostics: fixed allowlist keyed by name (no arbitrary commands, no build/repack).
+            $diagMap = [
+                'php_version'   => 'php -v',
+                'laravel_ver'   => 'php artisan --version',
+                'laravel_info'  => 'composer show laravel/framework | head -n 12',
+                'pkg_direct'    => 'composer show --direct',
+                'pkg_outdated'  => 'composer outdated --direct',
+                'comp_validate' => 'composer validate --no-check-publish',
+                'comp_diagnose' => 'composer diagnose',
+                'php_modules'   => 'php -m',
+            ];
+            $key = (string) ($_POST['diag'] ?? '');
+            $customCmd = trim((string) ($_POST['cmd'] ?? ''));
+            $saveFlag = !empty($_POST['save']) ? '1' : '0';
+            if (!valid_site($site)) {
+                flash('err', 'Bad site name');
+            } elseif ($customCmd !== '' && $key === '') {
+                // Custom command: runs in the site dir without a build; optionally saves changes to the package.
+                backend_msg(wtc(['--run', $site, $customCmd, $saveFlag]), 'Running: ' . $customCmd);
+            } elseif (!isset($diagMap[$key])) {
+                flash('err', 'Unknown diagnostic command');
             } else {
-                valid_site($site) ? backend_msg(wtc(['--build', $site]), "Background build job started for '$site'") : flash('err', 'Bad site name');
+                backend_msg(wtc(['--run', $site, $diagMap[$key]]), 'Running: ' . $diagMap[$key]);
             }
             go($back);
+        case 'build':
+            $cmd = trim((string) ($_POST['cmd'] ?? ''));
+            $ramOnly = !empty($_POST['ram_only']) ? '1' : '0';
+            if (!valid_site($site)) {
+                flash('err', 'Bad site name');
+            } else {
+                $args = ['--build', $site, $cmd, $ramOnly];
+                $label = $ramOnly === '1'
+                    ? "RAM-only build job started for '$site'"
+                    : ($cmd !== '' ? "Build job started: $cmd" : "Background build job started for '$site'");
+                backend_msg(wtc($args), $label);
+            }
+            go($back);
+        case 'debug_start':
+            header('Content-Type: application/json');
+            if (!valid_site($site)) {
+                echo json_encode(['ok' => false, 'error' => 'Invalid site name']);
+                exit;
+            }
+            $host = trim((string) ($_POST['host'] ?? site_host()));
+            if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+            echo json_encode(wtc_service_json(['--debug', 'start', $site, $host]), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+            exit;
+        case 'debug_stop':
+            header('Content-Type: application/json');
+            if (!valid_site($site)) {
+                echo json_encode(['ok' => false, 'error' => 'Invalid site name']);
+                exit;
+            }
+            if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+            echo json_encode(wtc_service_json(['--debug', 'stop', $site]), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+            exit;
         case 'site_rename':
             $newSite = strtolower(trim((string) ($_POST['new_name'] ?? '')));
             if (!valid_site($site)) {
@@ -693,6 +784,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 backend_msg(wtc(['--site-port', $site, $port]), $port !== '' ? "Dedicated port $port configured for '$site'" : "Dedicated port removed for '$site'");
             }
             go($back);
+        case 'site_domain':
+            $domain = trim((string) ($_POST['domain'] ?? ''));
+            if (!valid_site($site)) {
+                flash('err', 'Invalid site name');
+            } else {
+                backend_msg(wtc(['--site-domain', $site, $domain]), $domain !== '' ? "Default domain '$domain' configured for '$site'" : "Default domain cleared for '$site'");
+            }
+            go($back);
         case 'storage_link':
             $targetSite = trim((string) ($_POST['site'] ?? ''));
             if ($targetSite === '') {
@@ -732,6 +831,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 flash('err', 'Bad site name');
             }
+            go($back);
+        case 'cleanup_sd':
+            $includeRollbacks = !empty($_POST['include_rollbacks']);
+            $args = $includeRollbacks ? ['--cleanup-sd', '--all'] : ['--cleanup-sd'];
+            backend_msg(wtc($args), 'Cleaned old SD card staging and cache files');
             go($back);
         case 'delete':
             valid_site($site) ? backend_msg(wtc(['--delete', $site]), "Deleted '$site'") : flash('err', 'Bad site name');
@@ -827,6 +931,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'drop_upload':
             $isAjax = !empty($_POST['is_ajax']);
             $spinUp = !empty($_POST['spin_up']);
+            $ramOnly = !empty($_POST['ram_only']);
             $isIncremental = !empty($_POST['incremental_upload']);
             $recentMinutes = max(0, (int) ($_POST['recent_minutes'] ?? 0));
             $uploadedFileCount = max(0, (int) ($_POST['uploaded_file_count'] ?? 0));
@@ -1099,7 +1204,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $catalogRebuilding = false;
-                if ($shouldDeployLive) {
+                if ($shouldDeployLive || $ramOnly) {
+                    $shouldDeployLive = true;
                     // 1. Replace files directly in RAM immediately for quickest site access
                     [$rc, $out, $err] = wtc(['--direct-deploy', $siteName, $stageDir, $makePrimary, '--no-catalog']);
                     if ($rc !== 0)
@@ -1110,9 +1216,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     is_file('/mnt/ramdisk/sites/' . $siteSlug . '/artisan') ||
                                     is_file('/mnt/ramdisk/sites/' . $siteName . '/artisan');
 
-                    $runRouteClear = isset($_POST['run_route_clear']) ? !empty($_POST['run_route_clear']) : $isArtisanApp;
+                    $debugActive = is_file('/mnt/ramdisk/.debug/' . $siteName . '.json');
+                    $runRouteClear = isset($_POST['run_route_clear']) ? !empty($_POST['run_route_clear']) : ($isArtisanApp && !$isIncremental);
                     $runOptimizeClear = isset($_POST['run_optimize_clear']) ? !empty($_POST['run_optimize_clear']) : $isArtisanApp;
-                    $runStorageLink = isset($_POST['run_storage_link']) ? !empty($_POST['run_storage_link']) : $isArtisanApp;
+                    $runStorageLink = isset($_POST['run_storage_link']) ? !empty($_POST['run_storage_link']) : ($isArtisanApp && !$isIncremental);
                     $runZiggyGenerate = isset($_POST['run_ziggy_generate']) ? !empty($_POST['run_ziggy_generate']) : $isArtisanApp;
                     $runMigrations = !empty($_POST['run_migrations']);
                     $runSeeds = !empty($_POST['run_seeds']);
@@ -1178,9 +1285,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         }
                     }
 
-                    // 2. Rebuild the SD card catalog in the background after RAM & Artisan hooks are complete
-                    [$catRc] = wtc(['--rebuild-catalog', $siteName]);
-                    $catalogRebuilding = ($catRc === 0);
+                    // 2. Rebuild the SD card catalog in the background after RAM & Artisan hooks are complete (unless RAM-only)
+                    if (!$ramOnly) {
+                        [$catRc] = wtc(['--rebuild-catalog', $siteName]);
+                        $catalogRebuilding = ($catRc === 0);
+                    }
 
                 } else {
                     [$rc, $out, $err] = wtc(['--store-site', $siteName, $stageDir]);
@@ -1200,6 +1309,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'recent_minutes' => $recentMinutes,
                         'uploaded_file_count' => $uploadedFileCount,
                         'spun_up' => $shouldDeployLive,
+                        'ram_only' => $ramOnly,
+                        'debug_active' => $debugActive ?? false,
                         'catalog_rebuilding' => $catalogRebuilding,
                         'is_primary' => ($makePrimary === '1'),
                         'url' => $liveUrl,
@@ -1311,8 +1422,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (strlen($txt) > 1200)
                     $txt = '…' . substr($txt, -1200);
                 $results[] = "[$c]: " . $txt;
-                if ($rc !== 0)
+                if ($rc !== 0) {
                     $allOk = false;
+                    if (strpos($txt, 'composer install failed') !== false) {
+                        $results[] = 'Batch aborted: Laravel vendor/ repair failed.';
+                        break;
+                    }
+                }
             }
 
             if ($isAjax) {
@@ -1335,12 +1451,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             go($back);
         case 'db_create':
             $site = (string) ($_POST['site'] ?? '');
-            backend_msg(wtc(['--db-create', $site]), "Database created for $site");
+            $mode = !empty($_POST['force']) ? 'force' : 'reinit';
+            $r = wtc(['--db-create', $site, $mode]);
             if (!empty($_POST['is_ajax'])) {
                 header('Content-Type: application/json');
-                echo json_encode(['ok' => true]);
+                echo json_encode(['ok' => ($r[0] === 0), 'error' => ($r[0] === 0 ? '' : ($r[2] ?: $r[1] ?: 'Failed'))]);
                 exit;
             }
+            backend_msg($r, "Database " . ($mode === 'force' ? 'force-reinitialized' : 'initialized') . " for $site");
             go($back);
         case 'db_import':
             $site = (string) ($_POST['site'] ?? '');
@@ -1581,9 +1699,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             go($back);
         case 'service_patch':
+        case 'service_upgrade':
+            @set_time_limit(300);
             $svc = (string) ($_POST['service'] ?? '');
             $back = (string) ($_POST['back'] ?? 'services');
             $isAjax = !empty($_POST['is_ajax']);
+            $subCmd = ($a === 'service_upgrade') ? 'upgrade' : 'patch';
+            $verb = ($a === 'service_upgrade') ? 'upgrade' : 'patch';
 
             if (!preg_match('/^[a-zA-Z0-9_.@-]{1,80}$/', $svc)) {
                 if ($isAjax) {
@@ -1597,10 +1719,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 go($back);
             }
 
-            [$rc, $out, $err] = wtc(['--service', 'patch', $svc]);
+            [$rc, $out, $err] = wtc(['--service', $subCmd, $svc]);
             $res = json_decode(trim($out), true);
-            if (!is_array($res) && preg_match('/(\{.*\})/s', $out, $jm)) {
-                $res = json_decode($jm[1], true);
+            if (!is_array($res)) {
+                foreach (array_reverse(preg_split('/\r?\n/', trim($out)) ?: []) as $ln) {
+                    $ln = trim($ln);
+                    if ($ln !== '' && str_starts_with($ln, '{')) {
+                        $decoded = json_decode($ln, true);
+                        if (is_array($decoded)) { $res = $decoded; break; }
+                    }
+                }
             }
             if ($rc === 0 && is_array($res) && !empty($res['ok'])) {
                 if ($isAjax) {
@@ -1610,27 +1738,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
                     exit;
                 }
-                flash('ok', "Service '$svc' patched and restarted successfully.");
+                flash('ok', $res['message'] ?? "Service '$svc' {$verb}ed and restarted successfully.");
             } else {
-                $errMsg = is_array($res) && !empty($res['error']) ? $res['error'] : ($err !== '' ? $err : ($out !== '' ? $out : 'Patching failed'));
+                $errMsg = is_array($res) && !empty($res['error']) ? $res['error'] : ($err !== '' ? $err : ($out !== '' ? $out : ucfirst($verb) . 'ing failed'));
                 if ($isAjax) {
                     if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
                     header('Content-Type: application/json');
-                    echo json_encode(['ok' => false, 'error' => "Failed to patch service '$svc': $errMsg"]);
+                    echo json_encode(['ok' => false, 'error' => "Failed to $verb service '$svc': $errMsg"]);
                     if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
                     exit;
                 }
-                flash('err', "Failed to patch service '$svc': $errMsg");
+                flash('err', "Failed to $verb service '$svc': $errMsg");
             }
             go($back);
         case 'service_patch_all':
+            @set_time_limit(600);
             $back = (string) ($_POST['back'] ?? 'services');
             $isAjax = !empty($_POST['is_ajax']);
 
             [$rc, $out, $err] = wtc(['--service', 'patch-all']);
             $res = json_decode(trim($out), true);
-            if (!is_array($res) && preg_match('/(\{.*\})/s', $out, $jm)) {
-                $res = json_decode($jm[1], true);
+            if (!is_array($res)) {
+                foreach (array_reverse(preg_split('/\r?\n/', trim($out)) ?: []) as $ln) {
+                    $ln = trim($ln);
+                    if ($ln !== '' && str_starts_with($ln, '{')) {
+                        $decoded = json_decode($ln, true);
+                        if (is_array($decoded)) { $res = $decoded; break; }
+                    }
+                }
             }
             if ($rc === 0 && is_array($res) && !empty($res['ok'])) {
                 if ($isAjax) {
@@ -1653,12 +1788,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 flash('err', $errMsg);
             }
             go($back);
+        case 'service_set_version':
+        case 'service_unpin':
+        case 'service_enable_repo':
+        case 'service_refresh_lists':
+        case 'service_build_version':
+        case 'service_activate_built':
+        case 'service_repair':
+            @set_time_limit(900);
+            $svc = (string) ($_POST['service'] ?? '');
+            $ver = (string) ($_POST['version'] ?? '');
+            $pkg = (string) ($_POST['package'] ?? '');
+            $back = (string) ($_POST['back'] ?? 'services');
+            $isAjax = !empty($_POST['is_ajax']);
+            $res = null;
+            if (!preg_match('/^[a-zA-Z0-9_.@-]{1,80}$/', $svc)) {
+                $res = ['ok' => false, 'error' => 'Invalid service unit name'];
+            } elseif ($a === 'service_set_version' && !preg_match('/^[A-Za-z0-9.+:~_-]{1,80}$/', $ver)) {
+                $res = ['ok' => false, 'error' => 'Invalid version string'];
+            } elseif ($pkg !== '' && !preg_match('/^[a-z0-9][a-z0-9.+-]{0,60}$/', $pkg)) {
+                $res = ['ok' => false, 'error' => 'Invalid package name'];
+            } elseif ($a === 'service_set_version') {
+                $cmd = ['--service', 'set-version', $svc, $ver];
+                if ($pkg !== '') $cmd[] = $pkg;
+                $res = wtc_service_json($cmd);
+            } elseif ($a === 'service_unpin') {
+                $res = wtc_service_json(['--service', 'unpin', $svc]);
+            } elseif ($a === 'service_refresh_lists') {
+                $res = wtc_service_json(['--service', 'refresh-lists', $svc]);
+            } elseif ($a === 'service_build_version') {
+                $tarUrl = (string) ($_POST['tarball_url'] ?? '');
+                if (!preg_match('/^[0-9]+\.[0-9]+(\.[0-9]+)?([A-Za-z0-9.~_-]{0,32})$/', $ver)) {
+                    $res = ['ok' => false, 'error' => 'Invalid version string for source build'];
+                } else {
+                    $cmd = ['--service', 'build-version', $svc, $ver];
+                    if ($tarUrl !== '') $cmd[] = $tarUrl;
+                    $res = wtc_service_json($cmd);
+                }
+            } elseif ($a === 'service_activate_built') {
+                if (!preg_match('/^[0-9]+\.[0-9]+(\.[0-9]+)?([A-Za-z0-9.~_-]{0,32})$/', $ver)) {
+                    $res = ['ok' => false, 'error' => 'Invalid version string'];
+                } else {
+                    $res = wtc_service_json(['--service', 'activate-built', $svc, $ver]);
+                }
+            } elseif ($a === 'service_repair') {
+                $res = wtc_service_json(['--service', 'repair', $svc]);
+            } else {
+                $res = wtc_service_json(['--service', 'enable-repo', $svc]);
+            }
+            if ($isAjax) {
+                if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+                header('Content-Type: application/json');
+                echo json_encode($res);
+                if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
+                exit;
+            }
+            if (!empty($res['ok'])) {
+                flash('ok', (string) ($res['message'] ?? 'Done'));
+            } else {
+                flash('err', (string) ($res['error'] ?? 'Version change failed'));
+            }
+            go($back);
         case 'security_remediate':
+            @set_time_limit(300);
             $rule = (string) ($_POST['rule'] ?? '');
             $back = (string) ($_POST['back'] ?? 'services');
             $isAjax = !empty($_POST['is_ajax']);
 
-            if (!preg_match('/^[a-zA-Z0-9_.-]{1,80}$/', $rule)) {
+            if (!preg_match('/^[a-zA-Z0-9_.@-]{1,80}$/', $rule)) {
                 if ($isAjax) {
                     if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
                     header('Content-Type: application/json');
@@ -1671,7 +1868,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             [$rc, $out, $err] = wtc(['--service', 'remediate', $rule]);
-            $res = json_decode($out, true);
+            $res = json_decode(trim($out), true);
+            if (!is_array($res)) {
+                foreach (array_reverse(preg_split('/\r?\n/', trim($out)) ?: []) as $ln) {
+                    $ln = trim($ln);
+                    if ($ln !== '' && str_starts_with($ln, '{')) {
+                        $decoded = json_decode($ln, true);
+                        if (is_array($decoded)) { $res = $decoded; break; }
+                    }
+                }
+            }
             if ($rc === 0 && is_array($res) && !empty($res['ok'])) {
                 if ($isAjax) {
                     if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
@@ -1682,7 +1888,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 flash('ok', $res['message'] ?? "Security remediation for '$rule' applied.");
             } else {
-                $errMsg = $err !== '' ? $err : ($out !== '' ? $out : 'Remediation failed');
+                $errMsg = is_array($res) && !empty($res['error']) ? $res['error'] : ($err !== '' ? $err : ($out !== '' ? $out : 'Remediation failed'));
                 if ($isAjax) {
                     if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
                     header('Content-Type: application/json');
@@ -1970,6 +2176,44 @@ if (($_GET['action'] ?? '') === 'net_monitor') {
     echo json_encode($data);
     exit;
 }
+if (($_GET['action'] ?? '') === 'site_build_status') {
+    header('Content-Type: application/json');
+    echo json_encode(wj('build'), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    exit;
+}
+if (($_GET['action'] ?? '') === 'debug_status') {
+    header('Content-Type: application/json');
+    $dSite = trim((string) ($_GET['site'] ?? ''));
+    if ($dSite !== '' && valid_site($dSite)) {
+        echo json_encode(wtc_service_json(['--debug', 'status', $dSite]), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    } else {
+        echo json_encode(wj('debug', true), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    }
+    exit;
+}
+
+if (($_GET['action'] ?? '') === 'service_build_status') {
+    header('Content-Type: application/json');
+    $svc = (string) ($_GET['service'] ?? $_GET['unit'] ?? '');
+    if (!preg_match('/^[a-zA-Z0-9_.@-]{1,80}$/', $svc)) {
+        echo json_encode(['ok' => false, 'error' => 'Invalid service name']);
+        exit;
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+    echo json_encode(wtc_service_json(['--service', 'build-status', $svc]), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    exit;
+}
+if (($_GET['action'] ?? '') === 'service_versions') {
+    header('Content-Type: application/json');
+    $svc = (string) ($_GET['service'] ?? $_GET['unit'] ?? '');
+    if (!preg_match('/^[a-zA-Z0-9_.@-]{1,80}$/', $svc)) {
+        echo json_encode(['ok' => false, 'error' => 'Invalid service name']);
+        exit;
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+    echo json_encode(wtc_service_json(['--service', 'versions', $svc]), JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    exit;
+}
 if (($_GET['action'] ?? '') === 'service_logs') {
     $svc = (string) ($_GET['service'] ?? '');
     $lines = (int) ($_GET['lines'] ?? 50);
@@ -2212,6 +2456,16 @@ if (($_GET['action'] ?? '') === 'services_json') {
 }
 if (($_GET['action'] ?? '') === 'service_security_scan') {
     header('Content-Type: application/json');
+    if (!empty($_GET['async'])) {
+        [$rc, $out, $err] = wtc(['--cve-scan-bg']);
+        $data = json_decode($out, true);
+        if (!is_array($data) || empty($data)) {
+            echo json_encode(['ok' => false, 'error' => 'Failed to start background CVE worker: ' . $err]);
+            exit;
+        }
+        echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        exit;
+    }
     $force = !empty($_GET['force']) ? '1' : '0';
     if ($force === '1') {
         @set_time_limit(180);
@@ -2226,10 +2480,72 @@ if (($_GET['action'] ?? '') === 'service_security_scan') {
     echo json_encode(['ok' => true, 'report' => $data], JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
     exit;
 }
+if (($_GET['action'] ?? '') === 'cve_scan_status') {
+    header('Content-Type: application/json');
+    [$rc, $out, $err] = wtc(['--cve-scan-status']);
+    $data = json_decode($out, true);
+    if (!is_array($data) || empty($data)) {
+        $st = @is_file('/mnt/ramdisk/.cve_scan_status.json') ? json_decode((string)@file_get_contents('/mnt/ramdisk/.cve_scan_status.json'), true) : null;
+        $rep = @is_file('/mnt/ramdisk/.security_scan.json') ? json_decode((string)@file_get_contents('/mnt/ramdisk/.security_scan.json'), true) : null;
+        $data = [
+            'ok' => true,
+            'running' => !empty($st['running']),
+            'status' => $st ?: ['running' => false, 'percent' => 100, 'phase' => 'Idle'],
+            'report' => (!empty($st['running']) ? null : $rep),
+        ];
+    }
+    echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    exit;
+}
 if (($_GET['action'] ?? '') === 'cve_lookup') {
     header('Content-Type: application/json');
     $cve = (string) ($_GET['cve'] ?? $_GET['cve_id'] ?? '');
     echo json_encode(fetch_cve_details($cve), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+if (($_GET['action'] ?? '') === 'cve_db_status') {
+    header('Content-Type: application/json');
+    $pdo = wtc_security_db();
+    if (!$pdo) {
+        echo json_encode(['ok' => false, 'error' => 'Security database unavailable']);
+        exit;
+    }
+    $cveCount = (int)$pdo->query('SELECT COUNT(*) FROM cve_advisories')->fetchColumn();
+    $ruleCount = (int)$pdo->query('SELECT COUNT(*) FROM security_rules WHERE enabled = 1')->fetchColumn();
+    $feeds = $pdo->query('SELECT * FROM feed_sync_log ORDER BY last_sync DESC LIMIT 20')->fetchAll();
+    $rules = wtc_db_get_security_rules(($_GET['scope'] ?? '') !== '' ? (string)$_GET['scope'] : null, false);
+    echo json_encode([
+        'ok' => true,
+        'db_path' => wtc_security_db_path(),
+        'cve_advisories_count' => $cveCount,
+        'security_rules_count' => $ruleCount,
+        'feeds' => $feeds,
+        'rules' => $rules,
+    ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    exit;
+}
+if (($_GET['action'] ?? '') === 'cve_db_rule_save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    header('Content-Type: application/json');
+    $body = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($body)) $body = $_POST;
+    $pdo = wtc_security_db();
+    $saved = ($pdo && is_array($body)) ? wtc_db_upsert_security_rules($pdo, [$body], 'ui') : 0;
+    echo json_encode(['ok' => $saved > 0, 'saved' => $saved]);
+    exit;
+}
+if (($_GET['action'] ?? '') === 'cve_db_rule_import' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    header('Content-Type: application/json');
+    $rawBody = (string)file_get_contents('php://input');
+    $body = json_decode($rawBody, true);
+    $inputArg = is_array($body) && !empty($body['source']) ? (string)$body['source'] : $rawBody;
+    echo json_encode(wtc_db_import_bundle($inputArg));
+    exit;
+}
+if (($_GET['action'] ?? '') === 'cve_db_rule_delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    header('Content-Type: application/json');
+    $body = json_decode((string)file_get_contents('php://input'), true);
+    $rid = (string)($body['id'] ?? $_POST['id'] ?? $_GET['id'] ?? '');
+    echo json_encode(['ok' => wtc_db_delete_security_rule($rid), 'id' => $rid]);
     exit;
 }
 if (($_GET['action'] ?? '') === 'cve_check') {
@@ -2245,7 +2561,24 @@ if (($_GET['action'] ?? '') === 'cve_check') {
         $ver = '';
     }
 
-    $cves = audit_service_cves($unit, $ver, [], $force);
+    // Load active host issues from cached security report so dynamic rules (e.g. SEC-BIND-01) evaluate identically to Scan All
+    $activeIssues = [];
+    if (@is_file('/mnt/ramdisk/.security_scan.json')) {
+        $cachedSec = json_decode((string)@file_get_contents('/mnt/ramdisk/.security_scan.json'), true);
+        if (is_array($cachedSec['issues'] ?? null)) {
+            $activeIssues = $cachedSec['issues'];
+        }
+    }
+
+    $cves = audit_service_cves($unit, $ver, $activeIssues, $force);
+    $codeScope = function_exists('wtc_resolve_code_scope_for_unit') ? wtc_resolve_code_scope_for_unit($unit) : null;
+    $codeIssues = ($codeScope !== null && function_exists('wtc_scan_code_vulnerabilities'))
+        ? wtc_scan_code_vulnerabilities($codeScope)
+        : [];
+    $updatedReport = function_exists('wtc_update_scan_cache_unit')
+        ? wtc_update_scan_cache_unit($unit, $ver, $cves, $codeIssues)
+        : null;
+
     $pending = array_values(array_filter($cves, fn($c) => ($c['status'] ?? '') === 'pending' || !empty($c['is_affected'])));
 
     $badgeText = '🛡️ Hardened';
@@ -2271,6 +2604,9 @@ if (($_GET['action'] ?? '') === 'cve_check') {
             $badgeText = '⚠️ ' . ($primaryCve['id'] ?? 'Vulnerable') . ($moreCount > 0 ? " (+$moreCount)" : '');
             $badgeType = 'vulnerable';
         }
+    } elseif (!empty($codeIssues)) {
+        $badgeText = '⚠️ Config/Code (' . count($codeIssues) . ')';
+        $badgeType = 'vulnerable';
     } elseif (!empty($cves)) {
         $badgeText = '🛡️ Patched';
         $badgeType = 'patched';
@@ -2280,13 +2616,16 @@ if (($_GET['action'] ?? '') === 'cve_check') {
         'ok' => true,
         'unit' => $unit,
         'version' => $ver,
-        'has_vulnerabilities' => !empty($pending),
+        'has_vulnerabilities' => !empty($pending) || !empty($codeIssues),
         'vulnerabilities_count' => count($pending),
+        'code_issues_count' => count($codeIssues),
+        'code_issues' => $codeIssues,
         'badge_text' => $badgeText,
         'badge_type' => $badgeType,
         'primary_cve' => $primaryCve,
         'pending_cves' => $pending,
         'cves' => $cves,
+        'report' => $updatedReport,
         'scanned_at' => date('H:i:s'),
         'scanned_timestamp' => date('Y-m-d H:i:s')
     ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);

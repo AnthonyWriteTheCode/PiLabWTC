@@ -9,6 +9,7 @@ $sites = wj('sites');
 $buildJob = wj('build');
 $st = wj('status');
 $set = wj('settings');
+$debugSessions = wj('debug');
 $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
 ?>
 
@@ -16,15 +17,47 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
 <?php require __DIR__ . '/../dropzone.php'; ?>
 
 <?php if (!empty($buildJob['busy'])): ?>
-    <div class="card" style="border-color:#388bfd;background:#0d1b2a;margin-bottom:16px">
+    <div class="card" id="wtcSiteBuildCard" style="border-color:#388bfd;background:#0d1b2a;margin-bottom:16px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-            <h4 style="color:#79c0ff;margin:0">🔨 Background Build in Progress (npm run build)...</h4>
-            <span class="pill ok">Building in RAM</span>
+            <h4 id="wtcBuildTitle" style="color:#79c0ff;margin:0">🔨 Background Build in Progress (npm run build)...</h4>
+            <span id="wtcBuildBadge" class="pill ok">Building in RAM</span>
         </div>
-        <pre
-            style="background:#050a10;color:#7ee787;padding:12px;border-radius:6px;max-height:160px;overflow-y:auto;font-size:0.78rem;font-family:monospace;white-space:pre-wrap"><?= h($buildJob['log'] ?? 'Executing npm install && npm run build...') ?></pre>
-        <small style="color:#8b949e">Auto-refreshing until build finishes...</small>
-        <script>setTimeout(() => { if (window.wtcSpa) { window.wtcSpa.navigateTo('/?p=sites', false); } else { window.location.reload(); } }, 3000);</script>
+        <pre id="wtcBuildLogPre"
+            style="background:#050a10;color:#7ee787;padding:12px;border-radius:6px;max-height:180px;overflow-y:auto;font-size:0.78rem;font-family:monospace;white-space:pre-wrap"><?= h($buildJob['log'] ?? 'Executing npm install && npm run build...') ?></pre>
+        <small id="wtcBuildHint" style="color:#8b949e">Live-updating build output in place (no page reload)...</small>
+        <script>
+        (function() {
+            const pre = document.getElementById('wtcBuildLogPre');
+            const title = document.getElementById('wtcBuildTitle');
+            const badge = document.getElementById('wtcBuildBadge');
+            const hint = document.getElementById('wtcBuildHint');
+            if (pre) pre.scrollTop = pre.scrollHeight;
+            let timer = null;
+            function pollBuild() {
+                fetch('/?action=site_build_status', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+                    .then(r => r.json())
+                    .then(d => {
+                        if (pre && typeof d.log === 'string') {
+                            pre.textContent = d.log;
+                            pre.scrollTop = pre.scrollHeight;
+                        }
+                        if (!d.busy) {
+                            clearInterval(timer);
+                            const failed = typeof d.log === 'string' && d.log.includes('ERROR:');
+                            if (title) title.textContent = failed ? '❌ Background Build Failed' : '✅ Background Build Completed';
+                            if (title) title.style.color = failed ? '#ff7b72' : '#7ee787';
+                            if (badge) {
+                                badge.textContent = failed ? 'Failed' : 'Done';
+                                badge.className = failed ? 'pill err' : 'pill ok';
+                            }
+                            if (hint) hint.innerHTML = 'Build finished. <a href="/?p=sites" style="color:#79c0ff">Refresh list</a> if needed.';
+                        }
+                    })
+                    .catch(() => {});
+            }
+            timer = setInterval(pollBuild, 2500);
+        })();
+        </script>
     </div>
 <?php endif; ?>
 
@@ -45,6 +78,14 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
             <?php if ($totalRollbacks > 0): ?>
                 <?= form('rollback_clear', ['site' => '__ALL__', 'back' => 'sites'], '🧹 Clear All Rollbacks (' . $totalRollbacks . ' · ' . fmt_bytes($totalRollbackBytes) . ')', 'btn-ctrl', 'Delete ALL saved rollback snapshots across every site? This frees ' . fmt_bytes($totalRollbackBytes) . ' and cannot be undone.') ?>
             <?php endif; ?>
+            <?php $sdTempBytes = (int)($st['sdTempBytes'] ?? 0); ?>
+            <?= form('cleanup_sd', ['back' => 'sites'], '🗑️ Clean SD Temp' . ($sdTempBytes > 0 ? ' (' . fmt_bytes($sdTempBytes) . ')' : ''), 'btn-ctrl', 'Delete orphaned build/deploy staging files, apt package cache, rejected files, and prune any rollback snapshots beyond the 5-revision limit?') ?>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.78rem;color:#8b949e;background:#11171e;border:1px solid #30363d;border-radius:6px;padding:3px 8px" title="How often Watcher (2m) scans your selected folder for updated files">
+                <span>📡 Watcher scan:</span>
+                <input type="number" id="wtcWatchIntervalSec" min="3" max="3600" value="5" onchange="window.wtcDropzone && window.wtcDropzone.setWatchIntervalSeconds(this.value)" style="width:54px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:4px;padding:2px 5px;font-size:0.78rem;text-align:center">
+                <span>s</span>
+            </label>
+            <script>try{const _wi=localStorage.getItem('wtc_watch_interval_sec');if(_wi&&document.getElementById('wtcWatchIntervalSec'))document.getElementById('wtcWatchIntervalSec').value=_wi;}catch(_){}</script>
             <?= form('setting', ['key' => 'FORCE_HTTPS', 'value' => $forceHttps ? 'no' : 'yes', 'back' => 'sites'], $forceHttps ? '🔒 HTTPS Forced (Click to Disable)' : '🔓 Force HTTPS: Off', $forceHttps ? 'btn' : 'btn-ctrl', $forceHttps ? 'Disable Force HTTPS and allow plain HTTP on live sites?' : 'Force HTTPS on all live sites (redirects Port 80/8080 to Port 443)?') ?>
             <button type="button" class="btn" style="border-color:#388bfd;color:#79c0ff"
                 onclick="if (window.WtcLogViewer) { window.WtcLogViewer.openModal({}); }"
@@ -92,6 +133,9 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
                         <?php endif; ?>
                         <?php if ($isActive): ?>
                             <span class="pill ok">active in RAM</span>
+                            <?php $dbgRow = $debugSessions[$s['name']] ?? null; if (!empty($dbgRow['active'])): ?>
+                                <span class="pill" style="background:#26193d;color:#d2a8ff;border:1px solid #8957e5;font-size:0.72rem" title="Running in Debug Mode (Laravel APP_DEBUG=true<?= !empty($dbgRow['has_vite']) && !empty($dbgRow['port']) ? ' + Vite HMR :' . (int)$dbgRow['port'] : '' ?>)">🐞 Debug Mode</span>
+                            <?php endif; ?>
                             <?php if ($isPrimary): ?>
                                 <span class="pill" style="background:#1f6feb;color:#fff;font-size:0.72rem"
                                     title="Primary site serving Port 80 and Port 8080">⭐ Primary</span>
@@ -117,6 +161,21 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
                         <?php if (!empty($s['port'])): ?>
                             <a href="<?= h(site_port_url((int)$s['port'], '/')) ?>" target="_blank" class="pill ok" style="text-decoration:none;font-size:0.68rem" title="Dedicated Port listener">🌐 :<?= (int)$s['port'] ?></a>
                         <?php endif; ?>
+                        <?php if (!empty($s['domain'])): ?>
+                            <?php $domScheme = $forceHttps ? 'https://' : 'http://'; ?>
+                            <a href="<?= h($domScheme . $s['domain'] . '/') ?>" target="_blank" class="pill" style="background:#13233a;color:#79c0ff;border:1px solid #1f6feb;text-decoration:none;font-size:0.68rem" title="Default domain (also routes *.'<?= h($s['domain']) ?>' subdomains). Add to Windows hosts if simulating external DNS.">🌍 <?= h($s['domain']) ?></a>
+                        <?php endif; ?>
+                        <?php
+                        $dbg = $debugSessions[$s['name']] ?? null;
+                        if (!empty($dbg['active'])):
+                        ?>
+                            <span class="pill" style="background:#26193d;color:#d2a8ff;border:1px solid #8957e5;font-size:0.68rem" title="Debug Mode active (Laravel APP_DEBUG=true<?= !empty($dbg['has_vite']) && !empty($dbg['port']) ? ' + Vite HMR :' . (int)$dbg['port'] : '' ?>)">
+                                🐞 Debug<?= !empty($dbg['has_vite']) && !empty($dbg['port']) ? ' · Vite :' . (int)$dbg['port'] : '' ?>
+                            </span>
+                        <?php endif; ?>
+                        <span id="last-upload-<?= h($s['name']) ?>" style="display:none;font-size:0.72rem;color:#8b949e"></span>
+                        <span id="watch-status-<?= h($s['name']) ?>" style="display:none;font-size:0.72rem;color:#7ee787"></span>
+                        <script>if(window.wtcDropzone&&window.wtcDropzone.renderLastUploadBadge){window.wtcDropzone.renderLastUploadBadge(<?= json_encode($s['name']) ?>);}</script>
                     </div>
                 </td>
                 <td><?= fmt_bytes($s['size']) ?></td>
@@ -155,6 +214,9 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
                     <?php endif; ?>
                     <?php if (!empty($s['hasBuild'])): ?>
                         <?= form('build', ['site' => $s['name'], 'back' => 'sites'], '🔨 Build', '') ?>
+                        <?php if ($isActive): ?>
+                            <?= form('build', ['site' => $s['name'], 'ram_only' => '1', 'back' => 'sites'], '⚡ Build (RAM)', 'btn', 'Run npm run build in RAM only without saving to the SD card?') ?>
+                        <?php endif; ?>
                     <?php endif; ?>
                     <?php
                     $rbList = is_array($s['rollbacks'] ?? null) ? $s['rollbacks'] : [];
@@ -171,12 +233,22 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
 
                     <!-- Duplicate system instance button -->
                     <button type="button" class="btn" style="border-color:#388bfd;color:#79c0ff" onclick="openDuplicateModal('<?= h($s['name']) ?>', '<?= h($s['stack'] ?? '') ?>', <?= !empty($s['port']) ? (int)$s['port'] : 'null' ?>, <?= $isActive ? 'true' : 'false' ?>)" title="Duplicate <?= h($s['name']) ?> to run multiple versions or on a separate port">📋 Duplicate</button>
+                    <button type="button" class="btn" style="border-color:#388bfd;color:#79c0ff" onclick="promptSiteDomain('<?= h($s['name']) ?>', '<?= h($s['domain'] ?? '') ?>')" title="Set default domain (and *.domain subdomains) to simulate external traffic for <?= h($s['name']) ?>">🌍 Domain</button>
 
                     <!-- View Stack Logs button -->
                     <button type="button" class="btn" style="border-color:#30363d;color:#79c0ff" onclick="if (window.WtcLogViewer) { window.WtcLogViewer.openModal({ site: <?= h(json_encode($s['name'])) ?>, title: <?= h(json_encode('📜 Stack Logs — ' . $s['name'])) ?> }); }" title="View formatted logs for <?= h($s['name']) ?>">📜 View Logs</button>
 
                     <!-- Re-upload project button -->
                     <button type="button" class="btn btn-reupload" onclick="openReuploadModal('<?= h($s['name']) ?>', <?= $isActive ? 'true' : 'false' ?>, '<?= h($s['stack'] ?? '') ?>', <?= $isPrimary ? 'true' : 'false' ?>)" title="Re-upload archive or folder to update <?= h($s['name']) ?>">🔄 Re-upload</button>
+                    <button type="button" class="btn" id="btn-fast-ram-<?= h($s['name']) ?>" style="border-color:#2ea043;color:#7ee787" onclick="window.wtcDropzone && window.wtcDropzone.fastReuploadRamOnly('<?= h($s['name']) ?>', <?= $isPrimary ? 'true' : 'false' ?>)" title="One-click RAM-only re-upload from last selected folder (nothing saved to SD card)">⚡ Fast RAM</button>
+                    <button type="button" class="btn" id="btn-watch-<?= h($s['name']) ?>" style="border-color:#388bfd;color:#79c0ff" onclick="window.wtcDropzone && window.wtcDropzone.watcher('<?= h($s['name']) ?>', <?= $isPrimary ? 'true' : 'false' ?>)" title="Launch Debug Mode (Laravel APP_DEBUG + Vite/Vue HMR, no rebuild needed) and watch folder for files edited in the past 2 minutes to replace in RAM">📡 Watcher (2m)</button>
+                    <span id="debug-actions-<?= h($s['name']) ?>" style="display:<?= !empty($dbg['active']) ? 'inline-flex' : 'none' ?>;gap:6px;align-items:center;flex-wrap:wrap">
+                        <?php if (($s['stack'] ?? '') === 'laravel'): ?>
+                            <button type="button" class="btn" style="border-color:#2ea043;color:#7ee787" onclick="runDebugArtisan('<?= h($s['name']) ?>', 'migrate --force', this)" title="Run php artisan migrate --force in RAM for <?= h($s['name']) ?>">⚡ migrate</button>
+                            <button type="button" class="btn" style="border-color:#388bfd;color:#79c0ff" onclick="runDebugArtisan('<?= h($s['name']) ?>', 'optimize:clear', this)" title="Run php artisan optimize:clear in RAM for <?= h($s['name']) ?>">🧹 optimize:clear</button>
+                        <?php endif; ?>
+                        <button type="button" class="btn" style="border-color:#8957e5;color:#d2a8ff" onclick="if(window.wtcDropzone){window.wtcDropzone.stopDebugMode('<?= h($s['name']) ?>').then(()=>location.reload());}" title="Stop Vite dev server and exit Debug Mode for <?= h($s['name']) ?>">⏹️ Stop Debug</button>
+                    </span>
 
                     <!-- Protected Download button -->
                     <?php if ($s['size'] > 0 || $isActive): ?>
@@ -879,73 +951,274 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
 })();
 </script>
 
-<?php if (!empty($st['workers']['has_artisan'])): ?>
-        <?php $activeSite = (string) ($st['active'] ?? ''); ?>
+<?php
+$activeSiteRows = array_values(array_filter($sites, fn($s) => !empty($s['active']) || !empty($debugSessions[$s['name']]['active'])));
+$hasArtisanAny = !empty($st['workers']['has_artisan']);
+if ($hasArtisanAny || !empty($activeSiteRows)):
+    $reqMgmtSite = trim((string) ($_GET['mgmt_site'] ?? ''));
+    $mgmtSiteObj = null;
+    if ($reqMgmtSite !== '') {
+        foreach ($activeSiteRows as $_as) {
+            if ($_as['name'] === $reqMgmtSite) {
+                $mgmtSiteObj = $_as;
+                break;
+            }
+        }
+    }
+    if (!$mgmtSiteObj) {
+        foreach ($activeSiteRows as $_as) {
+            if (!empty($debugSessions[$_as['name']]['active'])) {
+                $mgmtSiteObj = $_as;
+                break;
+            }
+        }
+    }
+    if (!$mgmtSiteObj) {
+        $primaryName = (string) ($st['active'] ?? '');
+        foreach ($activeSiteRows as $_as) {
+            if ($_as['name'] === $primaryName || !empty($_as['isPrimary'])) {
+                $mgmtSiteObj = $_as;
+                break;
+            }
+        }
+        if (!$mgmtSiteObj && !empty($activeSiteRows)) {
+            $mgmtSiteObj = $activeSiteRows[0];
+        }
+    }
+
+    $activeSite = (string) ($mgmtSiteObj['name'] ?? ($st['active'] ?? ''));
+    $mgmtStack = strtolower((string) ($mgmtSiteObj['stack'] ?? ''));
+    if (($mgmtStack === '' || $mgmtStack === 'unknown') && $hasArtisanAny) {
+        $mgmtStack = 'laravel';
+    }
+    $mgmtHasBuild = !empty($mgmtSiteObj['hasBuild']);
+
+    $stackMgmtMeta = [
+        'laravel' => [
+            'title' => '🗄️ Laravel Database &amp; Artisan Management',
+            'pill' => 'Artisan Ready in RAM',
+            'has_db' => true,
+            'has_artisan' => true,
+            'has_vite' => true,
+            'has_build_form' => false,
+        ],
+        'spa' => [
+            'title' => '⚛️ SPA / Vite Frontend Management',
+            'pill' => 'SPA Ready in RAM',
+            'has_db' => false,
+            'has_artisan' => false,
+            'has_vite' => true,
+            'has_build_form' => true,
+        ],
+        'react' => [
+            'title' => '⚛️ React / Vite Frontend Management',
+            'pill' => 'SPA Ready in RAM',
+            'has_db' => false,
+            'has_artisan' => false,
+            'has_vite' => true,
+            'has_build_form' => true,
+        ],
+        'nodejs' => [
+            'title' => '🟢 Node.js &amp; Build Management',
+            'pill' => 'Node.js Ready in RAM',
+            'has_db' => false,
+            'has_artisan' => false,
+            'has_vite' => true,
+            'has_build_form' => true,
+        ],
+        'wordpress' => [
+            'title' => '📝 WordPress Stack &amp; Database Management',
+            'pill' => 'WordPress Ready in RAM',
+            'has_db' => true,
+            'has_artisan' => false,
+            'has_vite' => $mgmtHasBuild,
+            'has_build_form' => $mgmtHasBuild,
+        ],
+        'php' => [
+            'title' => '🐘 PHP / LAMP Stack &amp; Database Management',
+            'pill' => 'PHP Ready in RAM',
+            'has_db' => true,
+            'has_artisan' => false,
+            'has_vite' => $mgmtHasBuild,
+            'has_build_form' => $mgmtHasBuild,
+        ],
+        'lamp' => [
+            'title' => '🐘 PHP / LAMP Stack &amp; Database Management',
+            'pill' => 'PHP Ready in RAM',
+            'has_db' => true,
+            'has_artisan' => false,
+            'has_vite' => $mgmtHasBuild,
+            'has_build_form' => $mgmtHasBuild,
+        ],
+        'python' => [
+            'title' => '🐍 Python Stack &amp; Database Management',
+            'pill' => 'Python Ready in RAM',
+            'has_db' => true,
+            'has_artisan' => false,
+            'has_vite' => $mgmtHasBuild,
+            'has_build_form' => $mgmtHasBuild,
+        ],
+        'static' => [
+            'title' => '📄 Static Site &amp; Build Management',
+            'pill' => 'Static Ready in RAM',
+            'has_db' => false,
+            'has_artisan' => false,
+            'has_vite' => $mgmtHasBuild,
+            'has_build_form' => $mgmtHasBuild,
+        ],
+    ];
+    $mgmtCfg = $stackMgmtMeta[$mgmtStack] ?? [
+        'title' => '📦 Application Stack Management',
+        'pill' => 'Active in RAM',
+        'has_db' => false,
+        'has_artisan' => $hasArtisanAny,
+        'has_vite' => $mgmtHasBuild,
+        'has_build_form' => $mgmtHasBuild,
+    ];
+    if ($mgmtHasBuild) {
+        $mgmtCfg['has_vite'] = true;
+    }
+?>
     <div class="card" style="border-color:#388bfd;background:#0d1825;margin-bottom:16px">
-        <div class="card-head" style="margin-bottom:8px">
-            <h4 style="color:#7cc4ff;margin:0">🗄️ Laravel Database &amp; Artisan Management</h4>
-            <span class="pill ok">Artisan Ready in RAM</span>
+        <div class="card-head" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+            <h4 style="color:#7cc4ff;margin:0"><?= $mgmtCfg['title'] ?></h4>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <?php if (!empty($activeSiteRows)): ?>
+                    <select id="mgmtSiteSelect" aria-label="Select active or debug site to manage"
+                        style="background:#0d1117;border:1px solid #388bfd;color:#79c0ff;padding:3px 8px;border-radius:4px;font-size:0.78rem;font-weight:600;cursor:pointer"
+                        onchange="selectMgmtSite(this.value, this.options[this.selectedIndex]?.dataset?.stack || '')">
+                        <?php foreach ($activeSiteRows as $_as): ?>
+                            <?php $_asDbg = !empty($debugSessions[$_as['name']]['active']); ?>
+                            <option value="<?= h($_as['name']) ?>" data-stack="<?= h(strtolower((string)($_as['stack'] ?? ''))) ?>" data-debug="<?= $_asDbg ? '1' : '0' ?>" <?= $_as['name'] === $activeSite ? 'selected' : '' ?>>
+                                <?= h($_as['name']) ?><?= !empty($_as['isPrimary']) ? ' ⭐' : '' ?><?= $_asDbg ? ' 🐞 Debug' : '' ?><?= !empty($_as['stack']) ? ' (' . strtoupper($_as['stack']) . ')' : '' ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                <?php endif; ?>
+                <?php $activeIsDebug = !empty($debugSessions[$activeSite]['active']); ?>
+                <span id="mgmtDebugPill" class="pill" style="display:<?= $activeIsDebug ? 'inline-block' : 'none' ?>;background:#26193d;color:#d2a8ff;border:1px solid #8957e5">🐞 Debug Mode</span>
+                <span class="pill ok"><?= h($mgmtCfg['pill']) ?></span>
+            </div>
         </div>
+
+        <?php if ($mgmtCfg['has_db']): ?>
         <div
             style="background:#11171e;border:1px solid #2a3541;border-radius:6px;padding:10px 14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
             <div>
                 <div style="font-size:0.86rem;color:#c9d1d9">
-                    Active Site: <b><?= h($activeSite ?: 'active site') ?></b> &bull; Database:
-                    <code>w_<?= preg_replace('/[^a-z0-9_]/', '_', strtolower($activeSite ?: 'site')) ?></code>
+                    Active Site: <b id="mgmtSiteNameLabel"><?= h($activeSite ?: 'active site') ?></b> &bull; Database:
+                    <code id="mgmtDbNameLabel">w_<?= preg_replace('/[^a-z0-9_]/', '_', strtolower($activeSite ?: 'site')) ?></code>
                 </div>
                 <div id="siteDbStatusMsg" style="font-size:0.8rem;color:#8b949e;margin-top:2px">
                     Click "Verify Connection" to test live MariaDB communication and table status.
                 </div>
             </div>
-            <button type="button" class="btn" id="btnTestSiteDb" onclick="testActiveDbConnection('<?= h($activeSite) ?>')">
+            <button type="button" class="btn" id="btnTestSiteDb" onclick="testActiveDbConnection(window.wtcMgmtActiveSite || '<?= h($activeSite) ?>')">
                 🔌 Verify DB Connection
             </button>
         </div>
+        <?php else: ?>
+        <div
+            style="background:#11171e;border:1px solid #2a3541;border-radius:6px;padding:8px 14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+            <div style="font-size:0.86rem;color:#c9d1d9">
+                Active Site: <b id="mgmtSiteNameLabel"><?= h($activeSite ?: 'active site') ?></b>
+                <?php if ($mgmtStack !== '' && $mgmtStack !== 'unknown'): ?>
+                    &bull; Stack: <code><?= h(strtoupper($mgmtStack)) ?></code>
+                <?php endif; ?>
+            </div>
+            <a id="mgmtStackLink" href="/?p=stack_manager&site=<?= urlencode($activeSite) ?>" class="btn" style="font-size:0.78rem;padding:3px 8px">🥞 Stack Settings</a>
+        </div>
+        <?php endif; ?>
+
         <div style="margin-bottom:12px">
             <div style="font-size:0.8rem;font-weight:600;color:#8b949e;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px">
                 ⚡ Quick 1-Click Commands:
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#388bfd;color:#79c0ff" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'route:clear')">
-                    🧹 route:clear
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#388bfd;color:#79c0ff" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'optimize:clear')">
-                    ✨ optimize:clear
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'config:clear')">
-                    ⚙️ config:clear
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'cache:clear')">
-                    💾 cache:clear
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'view:clear')">
-                    👁️ view:clear
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#8957e5;color:#d2a8ff" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'ziggy:generate')">
-                    🔀 ziggy:generate
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'storage:link --force')">
-                    🔗 storage:link
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#2ea043;color:#7ee787" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'migrate --force')">
-                    ⚡ migrate
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#2ea043;color:#7ee787" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'db:seed --force')">
-                    🌱 db:seed
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'migrate:status')">
-                    📊 migrate:status
-                </button>
-                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'about')">
-                    ℹ️ about
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                <?php if ($mgmtCfg['has_artisan']): ?>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#388bfd;color:#79c0ff" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'route:clear')">
+                        🧹 route:clear
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#388bfd;color:#79c0ff" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'optimize:clear')">
+                        ✨ optimize:clear
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'config:clear')">
+                        ⚙️ config:clear
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'cache:clear')">
+                        💾 cache:clear
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'view:clear')">
+                        👁️ view:clear
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#8957e5;color:#d2a8ff" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'ziggy:generate')">
+                        🔀 ziggy:generate
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'storage:link --force')">
+                        🔗 storage:link
+                    </button>
+                <?php endif; ?>
+
+                <?php if ($mgmtCfg['has_db']): ?>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#d2992266;color:#f2cc60" onclick="reinitSiteDb(window.wtcMgmtActiveSite || '<?= h($activeSite) ?>', this, false)" title="Ensure MariaDB database and user exist without dropping tables">
+                        🗄️ Reinit DB
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#da363366;color:#ff7b72" onclick="reinitSiteDb(window.wtcMgmtActiveSite || '<?= h($activeSite) ?>', this, true)" title="DROP and recreate empty MariaDB database and user">
+                        ⚠️ Force Reinit DB
+                    </button>
+                <?php endif; ?>
+
+                <?php if ($mgmtCfg['has_artisan']): ?>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#2ea043;color:#7ee787" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'migrate --force')">
+                        ⚡ migrate
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#2ea043;color:#7ee787" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'db:seed --force')">
+                        🌱 db:seed
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'migrate:status')">
+                        📊 migrate:status
+                    </button>
+                    <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px" onclick="runSingleArtisan('<?= h($activeSite) ?>', 'about')">
+                        ℹ️ about
+                    </button>
+                <?php endif; ?>
+
+                <?php if ($mgmtCfg['has_vite']): ?>
+                    <form method="post" action="/" data-action="build" style="display:inline" onsubmit="return confirm('Rebuild Vite assets (npm run build) for <?= h($activeSite) ?>?')">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="build">
+                        <input type="hidden" name="site" value="<?= h($activeSite) ?>">
+                        <input type="hidden" name="cmd" value="npm run build">
+                        <input type="hidden" name="back" value="sites">
+                        <button type="submit" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#8957e5;color:#d2a8ff" title="Rebuild Vite frontend bundle (npm run build) in RAM">
+                            ⚡ Rebuild Vite
+                        </button>
+                    </form>
+                    <?php if (!$mgmtCfg['has_artisan']): ?>
+                        <form method="post" action="/" data-action="build" style="display:inline" onsubmit="return confirm('Run npm install &amp;&amp; npm run build for <?= h($activeSite) ?>?')">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="action" value="build">
+                            <input type="hidden" name="site" value="<?= h($activeSite) ?>">
+                            <input type="hidden" name="back" value="sites">
+                            <button type="submit" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#388bfd;color:#79c0ff" title="Install npm dependencies and run full build">
+                                📦 npm install &amp; build
+                            </button>
+                        </form>
+                    <?php endif; ?>
+                <?php endif; ?>
+
+                <button type="button" class="btn" style="font-size:0.78rem;padding:3px 8px;border-color:#30363d;color:#79c0ff"
+                    onclick="if (window.WtcLogViewer) { window.WtcLogViewer.openModal({ site: <?= h(json_encode($activeSite)) ?>, title: <?= h(json_encode('📜 Stack Logs — ' . $activeSite)) ?> }); }">
+                    📜 Stack Logs
                 </button>
             </div>
         </div>
 
-        <form method="post" id="formArtisanBatch" style="background:#11171e;border:1px solid #2a3541;border-radius:6px;padding:12px 14px">
+        <?php if ($mgmtCfg['has_artisan']): ?>
+        <form method="post" id="formArtisanBatch" onsubmit="return submitArtisanBatch(this);" style="background:#11171e;border:1px solid #2a3541;border-radius:6px;padding:12px 14px">
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="artisan">
-            <input type="hidden" name="site" value="<?= h($activeSite) ?>">
+            <input type="hidden" name="site" id="mgmtArtisanSiteInput" value="<?= h($activeSite) ?>">
             <input type="hidden" name="back" value="sites">
 
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));gap:12px;margin-bottom:12px">
@@ -1038,21 +1311,104 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
                 <button type="submit" class="btn-pri" style="padding:6px 14px;font-size:0.85rem">Execute Selected Commands</button>
             </div>
         </form>
+        <?php elseif ($mgmtCfg['has_build_form']): ?>
+        <form method="post" action="/" data-action="build" style="background:#11171e;border:1px solid #2a3541;border-radius:6px;padding:12px 14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <?= csrf_field() ?>
+            <input type="hidden" name="action" value="build">
+            <input type="hidden" name="site" value="<?= h($activeSite) ?>">
+            <input type="hidden" name="back" value="sites">
+            <span style="font-size:0.84rem;color:#8b949e;white-space:nowrap">Custom build:</span>
+            <input type="text" name="cmd" placeholder="e.g. npm run build, npx vite build" style="flex:1;min-width:220px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:4px;padding:4px 8px;font-size:0.84rem;font-family:monospace">
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:#7ee787;white-space:nowrap;cursor:pointer" title="Skip saving the built archive back to the SD card">
+                <input type="checkbox" name="ram_only" value="1">
+                <span>⚡ RAM only</span>
+            </label>
+            <button type="submit" class="btn-pri" style="padding:6px 14px;font-size:0.85rem">🔨 Run Build</button>
+        </form>
+        <?php endif; ?>
 
         <div id="artisanOutputConsole" style="display:none;margin-top:10px;background:#05080c;border:1px solid #30363d;border-radius:6px;padding:10px 12px;font-family:monospace;font-size:0.82rem;color:#c9d1d9;max-height:220px;overflow-y:auto;white-space:pre-wrap"></div>
     </div>
     <script>
-        function runSingleArtisan(site, cmd) {
+        window.wtcMgmtActiveSite = <?= json_encode($activeSite) ?>;
+        window.wtcMgmtActiveStack = <?= json_encode($mgmtStack) ?>;
+
+        function selectMgmtSite(siteName, stackName) {
+            if (!siteName) return;
+            if (stackName && window.wtcMgmtActiveStack && stackName !== window.wtcMgmtActiveStack) {
+                const u = '/?p=sites&mgmt_site=' + encodeURIComponent(siteName);
+                if (window.wtcSpa) { window.wtcSpa.navigateTo(u); } else { location.href = u; }
+                return;
+            }
+            window.wtcMgmtActiveSite = siteName;
+            const sel = document.getElementById('mgmtSiteSelect');
+            if (sel && sel.value !== siteName) sel.value = siteName;
+            const nameEl = document.getElementById('mgmtSiteNameLabel');
+            if (nameEl) nameEl.textContent = siteName;
+            const dbEl = document.getElementById('mgmtDbNameLabel');
+            if (dbEl) dbEl.textContent = 'w_' + siteName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+            const inp = document.getElementById('mgmtArtisanSiteInput');
+            if (inp) inp.value = siteName;
+            const stackLink = document.getElementById('mgmtStackLink');
+            if (stackLink) stackLink.href = '/?p=stack_manager&site=' + encodeURIComponent(siteName);
+            const dbgPill = document.getElementById('mgmtDebugPill');
+            if (dbgPill && sel) {
+                const opt = sel.options[sel.selectedIndex];
+                const isDbg = opt && opt.dataset && opt.dataset.debug === '1';
+                dbgPill.style.display = isDbg ? 'inline-block' : 'none';
+            }
+            const btnDb = document.getElementById('btnTestSiteDb');
+            if (btnDb) {
+                btnDb.textContent = '🔌 Verify DB Connection';
+                btnDb.style.borderColor = '';
+            }
+            const msgDb = document.getElementById('siteDbStatusMsg');
+            if (msgDb) msgDb.textContent = 'Click "Verify Connection" to test live MariaDB communication and table status.';
+        }
+        window.selectMgmtSite = selectMgmtSite;
+
+        function submitArtisanBatch(formEl) {
+            const targetSite = window.wtcMgmtActiveSite || (formEl.querySelector('input[name="site"]')?.value || '');
             const consoleBox = document.getElementById('artisanOutputConsole');
             if (consoleBox) {
                 consoleBox.style.display = 'block';
-                consoleBox.innerHTML = '<span style="color:#79c0ff">⏳ Running: php artisan ' + cmd + '...</span>';
+                consoleBox.innerHTML = '<span style="color:#79c0ff">⏳ Running selected Artisan commands on ' + targetSite + ' (in RAM)...</span>';
+            }
+            const fd = new FormData(formEl);
+            fd.set('site', targetSite);
+            fd.set('is_ajax', '1');
+
+            fetch('/', { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+                .then(r => r.json())
+                .then(data => {
+                    if (consoleBox) {
+                        if (data.ok) {
+                            consoleBox.innerHTML = '<span style="color:#7ee787">✅ Success (' + (data.site || targetSite) + '):</span>\n' + (data.output || 'Completed.');
+                        } else {
+                            consoleBox.innerHTML = '<span style="color:#ff7b72">❌ Error (' + (data.site || targetSite) + '):</span>\n' + (data.error || data.output || 'Execution failed.');
+                        }
+                    }
+                })
+                .catch(err => {
+                    if (consoleBox) {
+                        consoleBox.innerHTML = '<span style="color:#ff7b72">❌ Network error:</span> ' + err.message;
+                    }
+                });
+            return false;
+        }
+
+        function runSingleArtisan(site, cmd) {
+            const targetSite = window.wtcMgmtActiveSite || site;
+            const consoleBox = document.getElementById('artisanOutputConsole');
+            if (consoleBox) {
+                consoleBox.style.display = 'block';
+                consoleBox.innerHTML = '<span style="color:#79c0ff">⏳ Running: php artisan ' + cmd + ' on ' + targetSite + '...</span>';
             }
             const fd = new FormData();
-            fd.append('csrf', '<?= csrf_token() ?>');
+            fd.append('csrf', '<?= h(csrf()) ?>');
             fd.append('action', 'artisan');
             fd.append('is_ajax', '1');
-            fd.append('site', site);
+            fd.append('site', targetSite);
             fd.append('cmd', cmd);
 
             fetch('/', { method: 'POST', body: fd })
@@ -1060,9 +1416,9 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
                 .then(data => {
                     if (consoleBox) {
                         if (data.ok) {
-                            consoleBox.innerHTML = '<span style="color:#7ee787">✅ Success:</span>\n' + (data.output || 'Command completed successfully.');
+                            consoleBox.innerHTML = '<span style="color:#7ee787">✅ Success (' + (data.site || targetSite) + '):</span>\n' + (data.output || 'Command completed successfully.');
                         } else {
-                            consoleBox.innerHTML = '<span style="color:#ff7b72">❌ Error:</span>\n' + (data.error || data.output || 'Execution failed.');
+                            consoleBox.innerHTML = '<span style="color:#ff7b72">❌ Error (' + (data.site || targetSite) + '):</span>\n' + (data.error || data.output || 'Execution failed.');
                         }
                     }
                 })
@@ -1074,10 +1430,11 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
         }
 
         function testActiveDbConnection(site) {
+            const targetSite = window.wtcMgmtActiveSite || site;
             const btn = document.getElementById('btnTestSiteDb');
             const msg = document.getElementById('siteDbStatusMsg');
             if (btn) btn.textContent = '⏳ Testing connection...';
-            fetch('/?action=db_test&site=' + encodeURIComponent(site) + '&is_ajax=1')
+            fetch('/?action=db_test&site=' + encodeURIComponent(targetSite) + '&is_ajax=1')
                 .then(r => r.json())
                 .then(data => {
                     if (data.ok) {
@@ -1148,6 +1505,79 @@ $forceHttps = ($set['FORCE_HTTPS'] ?? 'no') === 'yes';
     </div>
 </div>
 <script>
+function promptSiteDomain(site, currentDomain) {
+    const val = prompt(
+        `Set default domain for '${site}' (leave blank to clear).\nAlso routes *.domain subdomains to this site.\n\nExample: writethecode.com`,
+        currentDomain || ''
+    );
+    if (val === null) return;
+    const f = document.createElement('form');
+    f.method = 'POST';
+    f.action = '/';
+    const fields = {
+        csrf: <?= json_encode(csrf()) ?>,
+        action: 'site_domain',
+        site: site,
+        domain: val.trim(),
+        back: 'sites'
+    };
+    for (const [k, v] of Object.entries(fields)) {
+        const inp = document.createElement('input');
+        inp.type = 'hidden';
+        inp.name = k;
+        inp.value = v;
+        f.appendChild(inp);
+    }
+    document.body.appendChild(f);
+    f.submit();
+}
+function runDebugArtisan(site, cmd, btn) {
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ ' + cmd.split(' ')[0] + '...';
+    }
+    const consoleBox = document.getElementById('artisanOutputConsole');
+    if (consoleBox) {
+        consoleBox.style.display = 'block';
+        consoleBox.innerHTML = '<span style="color:#79c0ff">⏳ Running: php artisan ' + cmd + '...</span>';
+    }
+    const fd = new FormData();
+    fd.append('csrf', <?= json_encode(csrf()) ?>);
+    fd.append('action', 'artisan');
+    fd.append('is_ajax', '1');
+    fd.append('site', site);
+    fd.append('cmd', cmd);
+
+    fetch('/', { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+        .then(r => r.json())
+        .then(data => {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = data.ok ? '✅ ' + cmd.split(' ')[0] : '❌ ' + cmd.split(' ')[0];
+                setTimeout(() => { btn.textContent = origText; }, 3000);
+            }
+            const out = (data.output || data.error || (data.ok ? 'Completed.' : 'Execution failed.')).trim();
+            if (consoleBox) {
+                consoleBox.innerHTML = data.ok
+                    ? '<span style="color:#7ee787">✅ Success:</span>\n' + out
+                    : '<span style="color:#ff7b72">❌ Error:</span>\n' + out;
+            }
+            if (window.wtcSpa && window.wtcSpa.showFlash) {
+                window.wtcSpa.showFlash(data.ok ? 'ok' : 'err', `php artisan ${cmd} (${site}): ${out.split('\n')[0]}`);
+            }
+        })
+        .catch(err => {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = '❌ Error';
+                setTimeout(() => { btn.textContent = origText; }, 3000);
+            }
+            if (consoleBox) {
+                consoleBox.innerHTML = '<span style="color:#ff7b72">❌ Network error:</span> ' + err.message;
+            }
+        });
+}
 function fmtRbBytes(b) {
     if (!b || b <= 0) return '0 B';
     const u = ['B','KB','MB','GB'];
@@ -1202,5 +1632,35 @@ function openRollbackModal(site, list) {
 }
 function closeRollbackModal() {
     document.getElementById('rollbackModal').style.display = 'none';
+}
+function reinitSiteDb(site, btn, force) {
+    if (!site) return;
+    const msg = force
+        ? '⚠️ FORCE Reinit DB for ' + site + '?\nThis will DROP the existing database and recreate it empty!'
+        : 'Reinitialize the MariaDB database and user for ' + site + '?\n(Creates the database/user if missing; does not drop existing tables.)';
+    if (!confirm(msg)) return;
+    const orig = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Reinit…'; }
+    const fd = new FormData();
+    fd.append('csrf', '<?= h(csrf()) ?>');
+    fd.append('action', 'db_create');
+    fd.append('site', site);
+    fd.append('force', force ? '1' : '0');
+    fd.append('back', 'sites');
+    fd.append('is_ajax', '1');
+    fetch('/?p=sites', { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+        .then(r => r.json())
+        .then(res => {
+            if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+            if (res && res.ok) {
+                alert((force ? 'Force-reinitialized' : 'Reinitialized') + ' MariaDB database & user for ' + site + '.');
+            } else {
+                alert('Reinit DB failed: ' + ((res && res.error) || 'Check MariaDB status'));
+            }
+        })
+        .catch(err => {
+            if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+            alert('Reinit DB failed: ' + (err.message || err));
+        });
 }
 </script>

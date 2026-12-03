@@ -154,6 +154,11 @@
             sub: 'Applying security patches and reloading system daemon...',
             icon: '🛡️'
         },
+        'service_upgrade': {
+            title: '⬆️ Upgrading Service to Latest Version',
+            sub: 'Installing latest available package release and reloading daemon...',
+            icon: '⬆️'
+        },
         'service_patch_all': {
             title: '🛡️ Patching All System Services',
             sub: 'Upgrading all packages with pending security advisories...',

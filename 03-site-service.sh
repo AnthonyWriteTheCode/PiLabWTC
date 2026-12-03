@@ -270,6 +270,13 @@ EOF
     ufw allow "$site_port/tcp" comment "Site $site Port" >/dev/null 2>&1 || true
   fi
 
+  # Generate custom domain vhost if configured in .meta.json
+  local site_domain=""
+  [ -f "$SITES_DIR/$site.meta.json" ] && site_domain="$(jq -r '.domain // empty' "$SITES_DIR/$site.meta.json" 2>/dev/null || true)"
+  if [ -n "$site_domain" ] && [ "$site_domain" != "null" ]; then
+    generate_site_domain_nginx_conf "$site" "$slug" "$site_domain" "$webroot" "$RAM_NGINX_SITES/${slug}-domain.conf"
+  fi
+
   # If this site should be the primary site (or no primary site exists)
   local cur_primary
   cur_primary="$(active_site)"
@@ -548,6 +555,13 @@ EOF
     ufw allow "$site_port/tcp" comment "Site $site Port" >/dev/null 2>&1 || true
   fi
 
+  # Generate custom domain vhost if configured in .meta.json
+  local site_domain=""
+  [ -f "$SITES_DIR/$site.meta.json" ] && site_domain="$(jq -r '.domain // empty' "$SITES_DIR/$site.meta.json" 2>/dev/null || true)"
+  if [ -n "$site_domain" ] && [ "$site_domain" != "null" ]; then
+    generate_site_domain_nginx_conf "$site" "$slug" "$site_domain" "$webroot" "$RAM_NGINX_SITES/${slug}-domain.conf"
+  fi
+
   # If this site should be the primary site (or no primary site exists, or site was already primary)
   local cur_primary
   cur_primary="$(active_site)"
@@ -622,6 +636,9 @@ ram_replace() {
   if [ "$had_live" -eq 1 ]; then
     log "Replacing uploaded files directly in RAM at $site_dir (site: $site, slug: $slug)..."
     protect_ram_overlay "$site" "$dir" "$site_dir"
+    if [ -f "/mnt/ramdisk/.debug/$site.json" ]; then
+      rm -f "$dir/public/hot" "$dir/.wtc-vite-hot" 2>/dev/null || true
+    fi
     # Check again after protection (in case .wtc-database.sql was protected/removed)
     restore_db=0
     if [ -f "$dir/.wtc-database.sql" ] || [ -f "$dir/.wtc-db.sql" ]; then
@@ -685,6 +702,12 @@ swap_dir() {
 boot() {
   ensure_ramdisk
   reload_ui_ram
+
+  # Restore persisted SD-card security scan / patched services state into RAM
+  if [ -s /var/lib/wtc-web/security_scan.json ] && [ ! -f "$RAM_MOUNT/.security_scan.json" ]; then
+    cp -f /var/lib/wtc-web/security_scan.json "$RAM_MOUNT/.security_scan.json" 2>/dev/null || true
+    chmod 0666 "$RAM_MOUNT/.security_scan.json" 2>/dev/null || true
+  fi
 
   # Signal the distinct boot-loading fan pulse immediately while services & sites come up
   [ -x /usr/local/bin/wtc-network ] && /usr/local/bin/wtc-network fan boot-start >/dev/null 2>&1 || true

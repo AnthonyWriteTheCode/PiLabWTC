@@ -8,7 +8,13 @@ declare(strict_types=1);
  * Variables passed in:
  * @var array $st Device status array
  */
-$rebootReq = is_file('/var/run/reboot-required');
+$rebootReq = !empty($st['rebootRequired']);
+if (!$rebootReq && @is_file('/mnt/ramdisk/.security_scan.json')) {
+    $secScan = json_decode((string)@file_get_contents('/mnt/ramdisk/.security_scan.json'), true);
+    foreach (($secScan['issues'] ?? []) as $iss) {
+        if (($iss['id'] ?? '') === 'reboot_required') { $rebootReq = true; break; }
+    }
+}
 $rejectedCount = (int) ($st['rejected'] ?? 0);
 $ramUsed = (float) ($st['ramUsed'] ?? 0);
 $ramSize = (float) ($st['ramSize'] ?? 1);

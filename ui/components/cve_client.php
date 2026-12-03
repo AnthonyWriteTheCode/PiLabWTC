@@ -10,6 +10,8 @@ declare(strict_types=1);
  * with robust local caching (24h TTL) and offline resiliency.
  */
 
+require_once __DIR__ . '/cve_library.php';
+
 if (!function_exists('debian_part_compare')) {
     /**
      * Compares two component parts according to Debian Policy Manual section 5.6.12.
@@ -88,7 +90,9 @@ if (!function_exists('debian_version_compare')) {
         if ($cmpUpstream !== 0) {
             return $cmpUpstream;
         }
-        if ($lastDash1 !== false && $lastDash2 !== false) {
+        if ($lastDash1 !== false || $lastDash2 !== false) {
+            if ($lastDash1 === false) return -1;
+            if ($lastDash2 === false) return 1;
             return debian_part_compare($rev1, $rev2);
         }
         return 0;
@@ -215,6 +219,18 @@ if (!function_exists('version_in_affected_range')) {
         $instWithoutEpoch = preg_replace('/^[0-9]+:/', '', $inst);
 
         foreach ($rangeSpecs as $range) {
+            // Distro-frozen advisories (without an upstream fix mark) do not apply to upstream vendor packages
+            // (nginx.org ~noble, mariadb.org +maria~ubu, redis.io rl1~, ondrej/sury PHP sury.org / +0~)
+            if (!empty($range['branch_distro_only'])) {
+                $isUpstreamVendorPkg = str_contains($instWithoutEpoch, 'sury.org')
+                    || str_contains($instWithoutEpoch, '+maria~')
+                    || str_contains($instWithoutEpoch, 'rl1~')
+                    || str_contains($instWithoutEpoch, '+0~')
+                    || (!str_contains($instWithoutEpoch, 'ubuntu') && !str_contains($instWithoutEpoch, '+deb') && str_contains($instWithoutEpoch, '~'));
+                if ($isUpstreamVendorPkg) {
+                    continue;
+                }
+            }
             $matched = true;
 
             // Prefix match (e.g. "8.5.*" matches any 8.5.x version)
@@ -229,6 +245,14 @@ if (!function_exists('version_in_affected_range')) {
             if ($matched && !empty($range['from'])) {
                 $fromVer = cve_normalize_version((string)$range['from']);
                 if (cve_compare_versions($inst, $fromVer) < 0) {
+                    $matched = false;
+                }
+            }
+
+            // Lower bound "after" (exclusive)
+            if ($matched && !empty($range['after'])) {
+                $afterVer = cve_normalize_version((string)$range['after']);
+                if (cve_compare_versions($inst, $afterVer) <= 0) {
                     $matched = false;
                 }
             }
@@ -249,10 +273,12 @@ if (!function_exists('version_in_affected_range')) {
                 }
             }
 
-            // Exact single version match
-            if (!empty($range['exact'])) {
+            // Exact single version match (supports both full string and upstream base match for CPEs)
+            if ($matched && !empty($range['exact'])) {
                 $exactVer = cve_normalize_version((string)$range['exact']);
-                if ($inst !== $exactVer) {
+                $instBase = preg_replace('/-[^-]+$/', '', $instWithoutEpoch);
+                $exactWithoutEpoch = preg_replace('/^[0-9]+:/', '', $exactVer);
+                if ($inst !== $exactVer && (str_contains($exactVer, '-') || $instBase !== $exactWithoutEpoch)) {
                     $matched = false;
                 }
             }
@@ -271,7 +297,7 @@ if (!function_exists('fetch_live_osv_advisories')) {
     /**
      * Fetches authentic live vulnerability advisories for an OS package from Google OSV API.
      */
-    function fetch_live_osv_advisories(string $pkgName, string $ecosystem = 'Debian'): array {
+    function fetch_live_osv_advisories(string $pkgName, string $ecosystem = 'Debian', ?string $hostOsKey = null): array {
         $url = 'https://api.osv.dev/v1/query';
         $ctx = stream_context_create([
             'http' => [
@@ -295,22 +321,28 @@ if (!function_exists('fetch_live_osv_advisories')) {
 
         $results = [];
         foreach ($json['vulns'] as $v) {
-            $id = (string)($v['id'] ?? '');
-            if (!empty($v['aliases']) && is_array($v['aliases'])) {
-                foreach ($v['aliases'] as $alias) {
-                    if (str_starts_with((string)$alias, 'CVE-')) {
-                        $id = (string)$alias;
-                        break;
+            $rawId = (string)($v['id'] ?? '');
+            $cveIds = [];
+            foreach (['aliases', 'related'] as $relField) {
+                if (!empty($v[$relField]) && is_array($v[$relField])) {
+                    foreach ($v[$relField] as $alias) {
+                        $aStr = strtoupper(trim((string)$alias));
+                        if (str_starts_with($aStr, 'UBUNTU-CVE-')) $aStr = substr($aStr, 7);
+                        if (str_starts_with($aStr, 'DEBIAN-CVE-')) $aStr = substr($aStr, 7);
+                        if (preg_match('/^CVE-[0-9]{4}-[0-9]{4,}$/', $aStr) && !in_array($aStr, $cveIds, true)) {
+                            $cveIds[] = $aStr;
+                        }
                     }
                 }
             }
-            if (str_starts_with($id, 'UBUNTU-CVE-')) {
-                $id = substr($id, 7);
+            if (empty($cveIds)) {
+                $id = $rawId;
+                if (str_starts_with($id, 'UBUNTU-CVE-')) $id = substr($id, 7);
+                if (str_starts_with($id, 'DEBIAN-CVE-')) $id = substr($id, 7);
+                if ($id === '') continue;
+                $cveIds = [$id];
             }
-            if (str_starts_with($id, 'DEBIAN-CVE-')) {
-                $id = substr($id, 7);
-            }
-            if ($id === '') continue;
+            $id = $cveIds[0];
 
             $summary = trim((string)($v['summary'] ?? (isset($v['details']) ? substr($v['details'], 0, 160) : 'Security Advisory ' . $id)));
             $desc = trim((string)($v['details'] ?? $summary));
@@ -327,50 +359,104 @@ if (!function_exists('fetch_live_osv_advisories')) {
 
             $fixedVer = '';
             $ranges = [];
+            $distroFixed = [];
+            $targetPkgLower = strtolower($pkgName);
+            $targetEcoLower = strtolower($ecosystem);
+            $hostKeyLower = strtolower(trim((string)($hostOsKey ?? '')));
+            if ($hostKeyLower === '' && preg_match('/^(debian|ubuntu):([0-9.]+)/', $targetEcoLower, $hm)) {
+                $hostKeyLower = $hm[1] . ':' . $hm[2];
+            }
             foreach ($v['affected'] ?? [] as $aff) {
                 $affPkg = strtolower((string)($aff['package']['name'] ?? ''));
-                if ($affPkg !== '' && $affPkg !== strtolower($pkgName)) {
-                    // If querying a versioned package like php8.5, skip unrelated package branches like php7.4 or php8.1
-                    if (preg_match('/^(?:php|mariadb)([0-9.]+)/', strtolower($pkgName), $m1) && preg_match('/^(?:php|mariadb)([0-9.]+)/', $affPkg, $m2)) {
-                        if ($m1[1] !== $m2[1]) continue;
-                    }
+                if ($affPkg !== '' && $affPkg !== $targetPkgLower) {
+                    // Reject unrelated packages bundled in multi-package OS advisories (e.g. apache2/openssl in an nginx CVE)
+                    continue;
+                }
+                $affEco = strtolower((string)($aff['package']['ecosystem'] ?? ''));
+                if (str_contains($affEco, ':pro:')) {
+                    // Skip paid Ubuntu Pro/ESM-only entries on standard Ubuntu hosts
+                    continue;
+                }
+                $ecoKey = '';
+                if (preg_match('/^(debian|ubuntu):([0-9.]+)/', $affEco, $em)) {
+                    $ecoKey = $em[1] . ':' . $em[2];
+                } elseif (preg_match('/^(debian|ubuntu):([0-9.]+)/', $targetEcoLower, $em)) {
+                    $ecoKey = $em[1] . ':' . $em[2];
+                }
+                if ($hostKeyLower !== '' && $ecoKey !== '' && $ecoKey !== $hostKeyLower) {
+                    // Never leak sibling OS release ranges (e.g. Ubuntu:22.04:LTS / Debian:13) onto this host release
+                    continue;
                 }
                 foreach ($aff['ranges'] ?? [] as $r) {
                     $from = '';
                     $before = '';
+                    $atOrBefore = '';
                     foreach ($r['events'] ?? [] as $ev) {
                         if (isset($ev['introduced'])) $from = (string)$ev['introduced'];
                         if (isset($ev['fixed'])) {
                             $before = (string)$ev['fixed'];
                             if ($fixedVer === '') $fixedVer = $before;
                         }
+                        if (isset($ev['last_affected'])) {
+                            $atOrBefore = (string)$ev['last_affected'];
+                        }
                     }
                     if ($before !== '') {
+                        if ($ecoKey !== '' && !isset($distroFixed[$ecoKey])) {
+                            $distroFixed[$ecoKey] = $before;
+                        }
                         $ranges[] = [
                             'from' => $from,
                             'before' => $before,
                             'display' => ($from !== '' && $from !== '0' ? "$from <= v < $before" : "< $before")
                         ];
+                    } elseif ($atOrBefore !== '') {
+                        $ranges[] = [
+                            'from' => $from,
+                            'at_or_before' => $atOrBefore,
+                            'display' => ($from !== '' && $from !== '0' ? "$from <= v <= $atOrBefore" : "<= $atOrBefore")
+                        ];
+                    } elseif ($from !== '' && $from !== '0' && $hostKeyLower !== '' && $ecoKey === $hostKeyLower) {
+                        // Only accept open-ended unfixed ranges from the exact host OS release ecosystem
+                        $ranges[] = [
+                            'from' => $from,
+                            'branch_distro_only' => true,
+                            'display' => ">= $from (unfixed)"
+                        ];
+                    }
+                }
+                if (empty($ranges) && !empty($aff['versions']) && is_array($aff['versions'])) {
+                    foreach (array_slice($aff['versions'], 0, 20) as $exactVer) {
+                        $exactStr = trim((string)$exactVer);
+                        if ($exactStr !== '') {
+                            $ranges[] = [
+                                'exact' => $exactStr,
+                                'display' => "== $exactStr"
+                            ];
+                        }
                     }
                 }
             }
 
-            if (empty($ranges)) {
+            if (empty($ranges) && empty($distroFixed)) {
                 continue;
             }
 
-            $results[] = [
-                'id' => $id,
-                'cvss' => $cvss,
-                'severity' => $severity,
-                'epss' => 0.0,
-                'cisa_kev' => false,
-                'title' => $summary,
-                'desc' => $desc,
-                'affected_ranges' => $ranges,
-                'fixed_version' => $fixedVer !== '' ? "$fixedVer+" : 'Distro security update',
-                'mitigation' => 'Upgrade package via apt-get or 1-click Services Monitor patch.'
-            ];
+            foreach ($cveIds as $emitId) {
+                $results[] = [
+                    'id' => $emitId,
+                    'cvss' => $cvss,
+                    'severity' => $severity,
+                    'epss' => 0.0,
+                    'cisa_kev' => false,
+                    'title' => $summary,
+                    'desc' => $desc,
+                    'affected_ranges' => $ranges,
+                    'distro_fixed' => $distroFixed,
+                    'fixed_version' => $fixedVer !== '' ? "$fixedVer+" : 'Distro security update',
+                    'mitigation' => 'Upgrade package via apt-get or 1-click Services Monitor patch.'
+                ];
+            }
         }
 
         return $results;
@@ -379,53 +465,22 @@ if (!function_exists('fetch_live_osv_advisories')) {
 
 if (!function_exists('get_cve_threat_catalog')) {
     /**
-     * Threat Intelligence Catalog dynamically queried from live public feeds (Google OSV, FIRST EPSS)
-     * with persistent local disk caching (24h TTL) and zero simulated fallback numbers.
+     * Database-backed Threat Intelligence Catalog.
+     *
+     * Reads cached advisories strictly from the SQLite database (`cve_advisories` table).
+     * When `$forceFresh` is true, fetches live threat intelligence feeds (Google OSV,
+     * Ubuntu Security API, Shodan CVEDB) and upserts them into the database.
+     * Contains zero hardcoded CVE or signature arrays.
      */
     function get_cve_threat_catalog(bool $forceFresh = false, ?string $targetCategory = null): array {
-        static $memoryCache = null;
-        if (!$forceFresh && $targetCategory === null && $memoryCache !== null) {
-            return $memoryCache;
+        $pdo = wtc_security_db();
+        if (!$forceFresh) {
+            return $pdo ? wtc_db_load_cve_catalog($targetCategory) : [];
         }
 
-        $cachePaths = [
-            '/var/lib/wtc-web/live_cve_catalog.json',
-            '/mnt/ramdisk/live_cve_catalog.json',
-            '/tmp/live_cve_catalog.json',
-            sys_get_temp_dir() . '/live_cve_catalog.json'
-        ];
-
-        $cacheFile = $cachePaths[0];
-        foreach ($cachePaths as $cp) {
-            if (file_exists($cp)) {
-                $cacheFile = $cp;
-                break;
-            }
-        }
-
-        // Use any existing local cache (regardless of age) unless a refresh was requested
-        if (!$forceFresh && file_exists($cacheFile)) {
-            $raw = @file_get_contents($cacheFile);
-            if ($raw) {
-                $decoded = json_decode($raw, true);
-                if (is_array($decoded) && !empty($decoded)) {
-                    $memoryCache = $decoded;
-                    return $decoded;
-                }
-            }
-        }
-
-        // Detect OS ecosystem from uname or /etc/os-release
-        $ecosystem = 'Debian';
-        $unameV = php_uname('v') . ' ' . php_uname('a');
-        if (stripos($unameV, 'ubuntu') !== false) {
-            $ecosystem = 'Ubuntu';
-        } elseif (@file_exists('/etc/os-release')) {
-            $osRel = @file_get_contents('/etc/os-release') ?: '';
-            if (stripos($osRel, 'ubuntu') !== false) {
-                $ecosystem = 'Ubuntu';
-            }
-        }
+        $osInfo = wtc_detect_os_release();
+        $ecosystem = $osInfo['osv_ecosystem'] ?? 'Debian';
+        $baseEcosystem = str_contains($ecosystem, ':') ? explode(':', $ecosystem, 2)[0] : $ecosystem;
 
         // Detect installed PHP version if running
         $activePhpMajorMinor = '8.2';
@@ -433,7 +488,6 @@ if (!function_exists('get_cve_threat_catalog')) {
             $activePhpMajorMinor = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
         }
 
-        // Standard PHP branches so any installed FPM/CLI service branch is recognized
         $phpPkgs = ["php$activePhpMajorMinor"];
         foreach ((array)@glob('/etc/php/*', GLOB_ONLYDIR) as $phpDir) {
             $b = basename($phpDir);
@@ -441,13 +495,8 @@ if (!function_exists('get_cve_threat_catalog')) {
                 $phpPkgs[] = "php$b";
             }
         }
-        foreach (['8.5', '8.4', '8.3', '8.2', '8.1'] as $b) {
-            if (!in_array("php$b", $phpPkgs, true)) {
-                $phpPkgs[] = "php$b";
-            }
-        }
 
-        // Live service-to-package targets
+        // Dynamic OS service -> upstream package / product mapping for live API queries
         $servicePkgMap = [
             'nginx' => ['nginx'],
             'mariadb' => ['mariadb', 'mariadb-10.11', 'mariadb-10.5'],
@@ -459,154 +508,196 @@ if (!function_exists('get_cve_threat_catalog')) {
             'php' => $phpPkgs
         ];
 
-        $catalog = [
-            'php' => [],
-            'nginx' => [],
-            'mariadb' => [
-                [
-                    'id' => 'SEC-BIND-01',
-                    'cvss' => 7.5,
-                    'severity' => 'high',
-                    'epss' => 0.0,
-                    'cisa_kev' => false,
-                    'title' => 'MariaDB Database Port 3306 Exposed to LAN',
-                    'desc' => 'MariaDB is listening on public network interfaces instead of binding strictly to loopback (127.0.0.1).',
-                    'affected_ranges' => [],
-                    'fixed_version' => 'bind-address = 127.0.0.1 (Drop-in 99-wtc-bind.cnf)',
-                    'mitigation' => 'Enforced bind-address = 127.0.0.1 in /etc/mysql/mariadb.conf.d/99-wtc-bind.cnf.'
-                ]
-            ],
-            'ssh' => [],
-            'smbd' => [],
-            'redis' => [],
-            'vsftpd' => [],
-            'avahi' => [],
-            'wtc' => [
-                [
-                    'id' => 'SEC-ZIP-01',
-                    'cvss' => 8.5,
-                    'severity' => 'high',
-                    'epss' => 0.0,
-                    'cisa_kev' => false,
-                    'title' => 'ZipSlip Path Traversal & Symlink Escape Defense',
-                    'desc' => 'Rejects archive file paths with ../ sequences and eliminates symlinks resolving outside webroot.',
-                    'affected_ranges' => [],
-                    'fixed_version' => 'Built-in (safe_php_extract)',
-                    'mitigation' => 'Pre-extraction validation in wtc-common.sh and safe_php_extract() in ui/index.php.'
-                ],
-                [
-                    'id' => 'SEC-RCE-02',
-                    'cvss' => 9.8,
-                    'severity' => 'critical',
-                    'epss' => 0.0,
-                    'cisa_kev' => false,
-                    'title' => 'Artisan Shell Metacharacter Injection Filter',
-                    'desc' => 'Blocks shell operators (; && | ` $ < >) to prevent command chaining in artisan tasks.',
-                    'affected_ranges' => [],
-                    'fixed_version' => 'Built-in (wtc-manage --artisan filter)',
-                    'mitigation' => 'Strict regex whitelist filter enforced in wtc-manage --artisan.'
-                ],
-                [
-                    'id' => 'SEC-RCE-03',
-                    'cvss' => 8.5,
-                    'severity' => 'high',
-                    'epss' => 0.0,
-                    'cisa_kev' => false,
-                    'title' => 'Worker Runtime Isolation & Whitelisting',
-                    'desc' => 'Restricts custom worker commands to approved interpreters (php, node, npm, python3).',
-                    'affected_ranges' => [],
-                    'fixed_version' => 'Built-in (wtc-workers validation)',
-                    'mitigation' => 'Enforced in wtc-workers runner before execution.'
-                ]
-            ]
-        ];
-
-        // Normal page loads are cache-only: never block the UI on network I/O.
-        // Live OSV queries happen only when the user presses a scan/refresh button.
-        if (!$forceFresh) {
-            $memoryCache = $catalog;
-            return $catalog;
-        }
-
-        // If a specific target category is requested, start with existing cached items
-        if ($targetCategory !== null && file_exists($cacheFile)) {
-            $rawExisting = @file_get_contents($cacheFile);
-            if ($rawExisting) {
-                $decodedExisting = json_decode($rawExisting, true);
-                if (is_array($decodedExisting)) {
-                    $catalog = array_merge($catalog, $decodedExisting);
-                }
-            }
-        }
-
-        // Determine targets: specific category or all services
         $targets = $servicePkgMap;
         if ($targetCategory !== null) {
-            if (isset($servicePkgMap[$targetCategory])) {
-                $targets = [$targetCategory => $servicePkgMap[$targetCategory]];
-            } else {
-                // Categories like 'system' or 'wtc' don't map to external OSV package queries
-                $targets = [];
-            }
+            $targets = isset($servicePkgMap[$targetCategory])
+                ? [$targetCategory => $servicePkgMap[$targetCategory]]
+                : [];
         }
 
-        // Fetch live OSV advisories for targeted services
+        $totalSynced = 0;
         foreach ($targets as $catKey => $pkgs) {
-            $seenIds = [];
-            $catalog[$catKey] = []; // Reset this category with fresh results
-            foreach ($pkgs as $pkg) {
-                $vulns = fetch_live_osv_advisories($pkg, $ecosystem);
-                if (empty($vulns)) {
-                    // Try alternative ecosystem (Ubuntu <-> Debian)
-                    $altEco = ($ecosystem === 'Ubuntu') ? 'Debian' : 'Ubuntu';
-                    $vulns = fetch_live_osv_advisories($pkg, $altEco);
+            $collected = [];
+            $mergeAdv = static function (array $adv) use (&$collected): void {
+                $id = (string)($adv['id'] ?? '');
+                if ($id === '') return;
+                if (!isset($collected[$id])) {
+                    $collected[$id] = $adv;
+                    return;
                 }
-                foreach ($vulns as $v) {
-                    $vid = $v['id'];
-                    if (!isset($seenIds[$vid])) {
-                        $seenIds[$vid] = true;
-                        $catalog[$catKey][] = $v;
+                if (!empty($adv['distro_fixed']) && is_array($adv['distro_fixed'])) {
+                    $collected[$id]['distro_fixed'] = array_merge(
+                        is_array($collected[$id]['distro_fixed'] ?? null) ? $collected[$id]['distro_fixed'] : [],
+                        $adv['distro_fixed']
+                    );
+                }
+                if (!empty($adv['affected_ranges']) && is_array($adv['affected_ranges'])) {
+                    $existingRanges = is_array($collected[$id]['affected_ranges'] ?? null) ? $collected[$id]['affected_ranges'] : [];
+                    $seenR = [];
+                    foreach ($existingRanges as $er) {
+                        $seenR[json_encode($er)] = true;
                     }
+                    foreach ($adv['affected_ranges'] as $nr) {
+                        $k = json_encode($nr);
+                        if (!isset($seenR[$k])) {
+                            $existingRanges[] = $nr;
+                            $seenR[$k] = true;
+                        }
+                    }
+                    $collected[$id]['affected_ranges'] = $existingRanges;
                 }
+                if ((float)($collected[$id]['cvss'] ?? 0) <= 0 && !empty($adv['cvss'])) {
+                    $collected[$id]['cvss'] = $adv['cvss'];
+                    $collected[$id]['severity'] = $adv['severity'] ?? $collected[$id]['severity'];
+                }
+            };
+
+            $hostOsKey = (string)($osInfo['os_key'] ?? '');
+            $ecosystemsChain = [$ecosystem];
+            if (str_ends_with($ecosystem, ':LTS')) {
+                $ecosystemsChain[] = substr($ecosystem, 0, -4);
             }
-        }
+            if ($baseEcosystem !== '' && !in_array($baseEcosystem, $ecosystemsChain, true)) {
+                $ecosystemsChain[] = $baseEcosystem;
+            }
 
-        // If network request succeeded and found live data, write cache
-        $totalFound = 0;
-        foreach ($catalog as $grp => $items) {
-            $totalFound += count($items);
-        }
-
-        if ($totalFound > 4) { // More than just our 4 built-in system rules
-            $encoded = json_encode($catalog, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
-            if ($encoded !== false && strlen($encoded) > 10) {
-                foreach ($cachePaths as $cp) {
-                    $dir = dirname($cp);
-                    if ((file_exists($cp) && is_writable($cp)) || (!file_exists($cp) && is_dir($dir) && is_writable($dir))) {
-                        @file_put_contents($cp, $encoded, LOCK_EX);
-                        @chmod($cp, 0664);
+            foreach ($pkgs as $pkg) {
+                // 1. Live Google OSV ecosystem feed: prefer release-qualified ecosystem (e.g. Ubuntu:26.04:LTS), fall back safely filtered by hostOsKey
+                $vulns = [];
+                $usedEco = $ecosystem;
+                foreach ($ecosystemsChain as $tryEco) {
+                    $vulns = fetch_live_osv_advisories($pkg, $tryEco, $hostOsKey);
+                    if (!empty($vulns)) {
+                        $usedEco = $tryEco;
                         break;
                     }
                 }
-            }
-            $memoryCache = $catalog;
-            return $catalog;
-        }
+                foreach ($vulns as $v) {
+                    $v['source'] = 'osv_' . strtolower($usedEco);
+                    $mergeAdv($v);
+                }
 
-        // If offline and old cache exists, keep using old cache
-        if (file_exists($cacheFile)) {
-            $raw = @file_get_contents($cacheFile);
-            if ($raw) {
-                $decoded = json_decode($raw, true);
-                if (is_array($decoded) && !empty($decoded)) {
-                    $memoryCache = $decoded;
-                    return $decoded;
+                // 2. Live Ubuntu Security API feed when host is Ubuntu
+                if (($osInfo['id'] ?? '') === 'ubuntu') {
+                    foreach (wtc_fetch_ubuntu_security_feed($pkg, $osInfo) as $uv) {
+                        $mergeAdv($uv);
+                    }
                 }
             }
+
+            // 3. Live NIST NVD v2 & Shodan CVEDB upstream feeds for canonical product names
+            $productQuery = ($catKey === 'ssh') ? 'openssh' : (($catKey === 'smbd') ? 'samba' : (($catKey === 'avahi') ? 'avahi' : $catKey));
+            foreach (wtc_fetch_nvd_product_feed($productQuery) as $nv) {
+                $mergeAdv($nv);
+            }
+            foreach (wtc_fetch_shodan_product_feed($productQuery) as $sv) {
+                $mergeAdv($sv);
+            }
+
+            // 4. On Ubuntu hosts, enrich ONLY upstream NVD/Shodan CVEs that actually match this host's
+            //    installed package version and lack Ubuntu release status (keeps --cve-sync fast: ~2-5 calls
+            //    instead of hundreds of irrelevant historical CVEs).
+            if (($osInfo['id'] ?? '') === 'ubuntu' && function_exists('wtc_enrich_ubuntu_cve_status')) {
+                $unitForCat = [
+                    'nginx' => 'nginx.service',
+                    'mariadb' => 'mariadb.service',
+                    'ssh' => 'ssh.service',
+                    'smbd' => 'smbd.service',
+                    'redis' => 'redis-server.service',
+                    'vsftpd' => 'vsftpd.service',
+                    'avahi' => 'avahi-daemon.service',
+                    'php' => 'php' . $activePhpMajorMinor . '-fpm.service',
+                ][$catKey] ?? '';
+                $installedForCat = ($unitForCat !== '' && function_exists('resolve_service_version'))
+                    ? resolve_service_version($unitForCat)
+                    : '';
+                $instNormCat = $installedForCat !== '' ? cve_normalize_version($installedForCat) : '';
+                if ($instNormCat !== '') {
+                    $enrichedCalls = 0;
+                    foreach ($collected as $cid => &$cItem) {
+                        if ($enrichedCalls >= 10) break;
+                        if (!preg_match('/^CVE-[0-9]{4}-[0-9]{4,}$/i', (string)$cid)) continue;
+                        $df = is_array($cItem['distro_fixed'] ?? null) ? $cItem['distro_fixed'] : [];
+                        $hasHostStatus = ($hostOsKey !== '' && (isset($df[$hostOsKey]) || !empty($df['__not_affected_' . $hostOsKey])));
+                        if ($hasHostStatus) continue;
+                        if (empty($cItem['affected_ranges']) || !version_in_affected_range($instNormCat, $cItem['affected_ranges'])) {
+                            continue;
+                        }
+                        $enrichedCalls++;
+                        $extraFixed = wtc_enrich_ubuntu_cve_status((string)$cid, $pkgs, $osInfo);
+                        if (!empty($extraFixed)) {
+                            $cItem['distro_fixed'] = array_merge($df, $extraFixed);
+                        }
+                    }
+                    unset($cItem);
+                }
+            }
+
+            if ($pdo) {
+                $totalSynced += wtc_db_upsert_cve_advisories($pdo, $catKey, array_values($collected), 'live_feed', true);
+            }
         }
 
-        $memoryCache = $catalog;
-        return $catalog;
+        if ($pdo && $totalSynced > 0) {
+            $logStmt = $pdo->prepare("
+                INSERT INTO feed_sync_log (feed_key, feed_url, last_sync, status, record_count)
+                VALUES (:k, :u, :t, :s, :c)
+                ON CONFLICT(feed_key) DO UPDATE SET
+                    last_sync = excluded.last_sync,
+                    status = excluded.status,
+                    record_count = excluded.record_count
+            ");
+            $logStmt->execute([
+                ':k' => $targetCategory ?? 'all_services',
+                ':u' => 'https://api.osv.dev/v1/query + ubuntu.com + cvedb.shodan.io',
+                ':t' => time(),
+                ':s' => 'ok',
+                ':c' => $totalSynced,
+            ]);
+        }
+
+        return $pdo ? wtc_db_load_cve_catalog($targetCategory) : [];
+    }
+}
+
+if (!function_exists('service_stack_family')) {
+    /**
+     * Stack-component family for a unit (nginx, php, mariadb, redis) or '' when version selection
+     * is not offered. Mirrors svc_family() in 02-manage-site.sh.
+     */
+    function service_stack_family(string $unit): string {
+        $u = strtolower(preg_replace('/\.service$/', '', trim($unit)));
+        if (preg_match('/\.(socket|timer|path|target)$/', $u) || str_contains($u, '@')) return '';
+        if ($u === 'nginx') return 'nginx';
+        if ($u === 'php' || $u === 'php-fpm' || preg_match('/^php[0-9]+(\.[0-9]+)?-fpm$/', $u)) return 'php';
+        if (in_array($u, ['mariadb', 'mysql', 'mysqld'], true)) return 'mariadb';
+        if (in_array($u, ['redis', 'redis-server'], true)) return 'redis';
+        return '';
+    }
+}
+
+if (!function_exists('service_is_stack_unit')) {
+    function service_is_stack_unit(string $unit): bool {
+        return service_stack_family($unit) !== '';
+    }
+}
+
+if (!function_exists('service_pin_info')) {
+    /**
+     * Returns the user-selected version pin for the unit's stack family
+     * (from /var/lib/wtc-web/service_versions.json) or null when not pinned.
+     */
+    function service_pin_info(string $unit): ?array {
+        static $state = null;
+        $fam = service_stack_family($unit);
+        if ($fam === '') return null;
+        if ($state === null) {
+            $raw = @file_get_contents('/var/lib/wtc-web/service_versions.json');
+            $d = $raw !== false ? json_decode($raw, true) : null;
+            $state = is_array($d) && is_array($d['pins'] ?? null) ? $d['pins'] : [];
+        }
+        $p = $state[$fam] ?? null;
+        return (is_array($p) && !empty($p['version'])) ? $p : null;
     }
 }
 
@@ -661,6 +752,14 @@ if (!function_exists('is_cve_patched')) {
         $c = strtoupper(trim($cveId));
         $instNorm = cve_normalize_version($installedVer);
 
+        // Determine if the current installed version is still provably affected by this CVE
+        $isStillAffectedByVersion = false;
+        if (is_array($cveInfo) && !wtc_is_distro_cve_fixed($installedVer, $cveInfo)) {
+            if (!empty($cveInfo['affected_ranges']) && $instNorm !== '') {
+                $isStillAffectedByVersion = version_in_affected_range($instNorm, $cveInfo['affected_ranges']);
+            }
+        }
+
         // Check whether an official package upgrade is pending in apt repositories
         $candVer = resolve_service_candidate_version($unit);
         $candNorm = cve_normalize_version($candVer);
@@ -695,22 +794,24 @@ if (!function_exists('is_cve_patched')) {
             }
 
             if ($unitMatches) {
-                // Anti-downgrade check: If receipt recorded a package version and installed version is lower,
-                // the service has been downgraded. Invalidate receipt.
-                if ($pu !== 'all' && $pu !== '*' && $instNorm !== '' && $pVer !== '' && $pVer !== 'hardened' && $pVer !== '127.0.0.1') {
+                // Anti-downgrade check: Only compare numeric package version receipts (skip config flags like hardened, ssl_session_tickets_off, permit_tunnel_no, 127.0.0.1)
+                if ($pu !== 'all' && $pu !== '*' && $instNorm !== '' && $pVer !== '' && $pVer !== '127.0.0.1' && preg_match('/^[0-9]+(?::[0-9]+)?\.[0-9]/', $pVer)) {
                     $pVerNorm = cve_normalize_version($pVer);
-                    if ($pVerNorm !== '' && cve_compare_versions($instNorm, $pVerNorm) < 0) {
+                    if ($pVerNorm !== '' && preg_match('/^[0-9]/', $pVerNorm) && cve_compare_versions($instNorm, $pVerNorm) < 0) {
                         return false;
                     }
                 }
 
-                // If this is a package binary CVE and a newer candidate exists in apt,
-                // the package needs updating before receipt is considered active.
-                if ($hasPendingUpgrade && ($pc === 'ALL' || $pc === '*' || $pc === 'PACKAGE_UPGRADE')) {
-                    return false;
+                // Generic wildcard receipts ('ALL', '*', 'PACKAGE_UPGRADE') must NEVER suppress a CVE
+                // whose affected version range still matches the currently installed binary version.
+                if ($pc === 'ALL' || $pc === '*' || $pc === 'PACKAGE_UPGRADE') {
+                    if ($hasPendingUpgrade || $isStillAffectedByVersion) {
+                        continue;
+                    }
+                    return true;
                 }
 
-                if ($pc === 'ALL' || $pc === '*' || $pc === $c || $pc === 'PACKAGE_UPGRADE') {
+                if ($pc !== '' && $pc === $c) {
                     return true;
                 }
             }
@@ -754,9 +855,10 @@ if (!function_exists('check_service_downgrade')) {
 
             if ($unitMatches) {
                 $verStr = trim((string)($p['version'] ?? ''));
-                if ($verStr !== '' && $verStr !== 'hardened' && $verStr !== '127.0.0.1') {
+                // Only treat real numeric package versions as downgrade baselines (ignore config-mitigation labels like ssl_session_tickets_off, permit_tunnel_no, hardened, 127.0.0.1)
+                if ($verStr !== '' && $verStr !== '127.0.0.1' && preg_match('/^[0-9]+(?::[0-9]+)?\.[0-9]/', $verStr)) {
                     $norm = cve_normalize_version($verStr);
-                    if ($norm !== '') {
+                    if ($norm !== '' && preg_match('/^[0-9]/', $norm)) {
                         if ($highestRecordedVer === '' || cve_compare_versions($norm, $highestRecordedVer) > 0) {
                             $highestRecordedVer = $norm;
                         }
@@ -916,6 +1018,10 @@ if (!function_exists('resolve_service_version')) {
 
 if (!function_exists('resolve_service_version_uncached')) {
     function resolve_service_version_uncached(string $unit): string {
+        $pin = service_pin_info($unit);
+        if (is_array($pin) && !empty($pin['source_build']) && !empty($pin['version'])) {
+            return (string)$pin['version'];
+        }
         $u = strtolower(trim($unit));
         $uBare = preg_replace('/\.(service|socket|timer|path|target)$/', '', $u);
 
@@ -1099,16 +1205,20 @@ if (!function_exists('audit_service_cves')) {
 
             $isAffected = false;
             $cveId = (string)($cve['id'] ?? '');
+            $distroBackportFixed = false;
 
-            // Handle dynamically evaluated non-semver rules (e.g. MariaDB LAN Port Exposure)
-            if ($cveId === 'SEC-BIND-01') {
-                $isAffected = in_array('db_port_exposed', array_column($activeIssues, 'id'), true);
+            // Check distro backport status from DB, active host condition, or affected version range
+            if (wtc_is_distro_cve_fixed($installedVer, $cve)) {
+                $isAffected = false;
+                $distroBackportFixed = true;
             } elseif (!empty($cve['affected_ranges'])) {
                 $matchedRange = null;
                 $isAffected = version_in_affected_range($normVer, $cve['affected_ranges'], $matchedRange);
                 if ($isAffected && !empty($matchedRange['before'])) {
                     $cve['fixed_version'] = $matchedRange['before'] . '+';
                 }
+            } elseif (in_array($cveId, array_column($activeIssues, 'id'), true)) {
+                $isAffected = true;
             }
 
             // Check if service or CVE has an applied patch/hardening receipt
@@ -1127,7 +1237,9 @@ if (!function_exists('audit_service_cves')) {
                 $cve['status'] = 'clean';
                 $cve['patch_applied'] = false;
                 $cve['is_affected'] = false;
-                if (!empty($cve['affected_ranges'])) {
+                if ($distroBackportFixed) {
+                    $cve['mitigation'] = ($cve['mitigation'] ?? '') . ' [Patched via OS security backport: ' . $installedVer . ']';
+                } elseif (!empty($cve['affected_ranges'])) {
                     $cve['mitigation'] = ($cve['mitigation'] ?? '') . ' [Resolved in installed OS package release]';
                 }
             }

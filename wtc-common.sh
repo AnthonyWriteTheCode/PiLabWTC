@@ -629,8 +629,22 @@ configure_site_env() {
     proto="http"
   fi
 
+  local site_domain=""
+  if [ -n "$site_name" ] && [ -f "$SITES_DIR/${site_name}.meta.json" ] && command -v jq >/dev/null 2>&1; then
+    site_domain="$(jq -r '.domain // empty' "$SITES_DIR/${site_name}.meta.json" 2>/dev/null || true)"
+  fi
+
   local target_app_url target_asset_url target_session_path
-  if [ -n "$port" ] && [ "$port" != "0" ] && [ "$port" != "none" ] && [ "$port" != "null" ]; then
+  if [ -n "$site_domain" ] && [ "$site_domain" != "null" ]; then
+    host_base="$site_domain"
+    if [ -n "$port" ] && [ "$port" != "0" ] && [ "$port" != "none" ] && [ "$port" != "null" ]; then
+      target_app_url="${proto}://${host_base}:${port}"
+    else
+      target_app_url="${proto}://${host_base}"
+    fi
+    target_asset_url=""
+    target_session_path="/"
+  elif [ -n "$port" ] && [ "$port" != "0" ] && [ "$port" != "none" ] && [ "$port" != "null" ]; then
     target_app_url="${proto}://${host_base}:${port}"
     target_asset_url=""
     target_session_path="/"
@@ -745,26 +759,24 @@ save_site_rollback() {
   fi
 }
 
-# Write/update SITES_DIR/<name>.meta.json atomically from <dir> while preserving assigned port.
+# Write/update SITES_DIR/<name>.meta.json atomically from <dir> while preserving assigned port and domain.
 write_site_meta() {
   local name="$1" dir="$2"
   local meta_f="$SITES_DIR/$name.meta.json"
-  local stack="unknown" hasBuild="false" cur_port="null"
+  local stack="unknown" hasBuild="false" cur_port="null" cur_domain=""
   if [ -d "$dir" ]; then
     stack="$(detect_site_stack "$dir")"
     [ -f "$dir/package.json" ] && hasBuild="true"
   fi
   if [ -f "$meta_f" ] && command -v jq >/dev/null 2>&1; then
     cur_port="$(jq -r '.port // null' "$meta_f" 2>/dev/null || echo null)"
+    cur_domain="$(jq -r '.domain // empty' "$meta_f" 2>/dev/null || true)"
   fi
   if command -v jq >/dev/null 2>&1; then
-    if [ -n "$cur_port" ] && [ "$cur_port" != "null" ]; then
-      jq -nc --arg st "$stack" --argjson hb "$hasBuild" --argjson m "$(date +%s)" --argjson pt "$cur_port" \
-        '{stack:$st, hasBuild:$hb, mtime:$m, port:$pt}' > "$meta_f.tmp" && mv -f "$meta_f.tmp" "$meta_f"
-    else
-      jq -nc --arg st "$stack" --argjson hb "$hasBuild" --argjson m "$(date +%s)" \
-        '{stack:$st, hasBuild:$hb, mtime:$m}' > "$meta_f.tmp" && mv -f "$meta_f.tmp" "$meta_f"
-    fi
+    jq -nc --arg st "$stack" --argjson hb "$hasBuild" --argjson m "$(date +%s)" \
+      --argjson pt "${cur_port:-null}" --arg dom "$cur_domain" \
+      '{stack:$st, hasBuild:$hb, mtime:$m} + (if $pt != null then {port:$pt} else {} end) + (if $dom != "" then {domain:$dom} else {} end)' \
+      > "$meta_f.tmp" && mv -f "$meta_f.tmp" "$meta_f"
   else
     cat > "$meta_f.tmp" <<EOF
 {"stack":"$stack","hasBuild":$hasBuild,"mtime":$(date +%s)}
@@ -871,10 +883,19 @@ db_create() {
   valid_name "$site" || return 1
   db_available || { log "MariaDB is not running/installed"; return 1; }
   f="$(db_cred_file "$site")"
-  if [ -f "$f" ] && [ "$mode" != rotate ]; then return 0; fi
+  if [ -f "$f" ] && [ "$mode" != rotate ] && [ "$mode" != reinit ] && [ "$mode" != force ]; then return 0; fi
   id="$(db_ident "$site")"
-  pw="$(openssl rand -hex 12)"
-  db_sql "CREATE DATABASE IF NOT EXISTS \`$id\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  pw=""
+  if [ "$mode" = reinit ] || [ "$mode" = force ]; then
+    [ -f "$f" ] && pw="$(awk -F= '/^DB_PASS=/{print $2; exit}' "$f" 2>/dev/null || true)"
+    if [ -z "$pw" ] && [ -f "$RAM_SITES_DIR/$site/.env" ]; then
+      pw="$(awk -F= '/^DB_PASSWORD=/{print $2; exit}' "$RAM_SITES_DIR/$site/.env" 2>/dev/null || true)"
+    fi
+  fi
+  [ -n "$pw" ] || pw="$(openssl rand -hex 12)"
+  local drop_sql=""
+  [ "$mode" = force ] && drop_sql="DROP DATABASE IF EXISTS \`$id\`; "
+  db_sql "${drop_sql}CREATE DATABASE IF NOT EXISTS \`$id\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS '$id'@'localhost' IDENTIFIED BY '$pw';
 CREATE USER IF NOT EXISTS '$id'@'127.0.0.1' IDENTIFIED BY '$pw';
 ALTER USER '$id'@'localhost' IDENTIFIED BY '$pw';
@@ -1233,6 +1254,21 @@ location = /$slug {
     return 301 /$slug/;
 }
 
+# Never expose index.php / index.html / index.htm in the browser URL
+set \$wtc_idx_${slug_var} "";
+if (\$request_uri ~* "^(/$slug/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?\$") {
+    set \$wtc_idx_${slug_var} \$1;
+}
+if (\$request_uri ~* "^/$slug/index\.php(/[^\?]*)(?:\?.*)?\$") {
+    set \$wtc_idx_${slug_var} "/$slug\$1";
+}
+if (\$request_method !~ ^(?:GET|HEAD)\$) {
+    set \$wtc_idx_${slug_var} "";
+}
+if (\$wtc_idx_${slug_var} != "") {
+    return 301 \$wtc_idx_${slug_var}\$is_args\$args;
+}
+
 # Auto-rewrite for $slug:
 # If a request (form submission, XHR, relative asset, or redirect follow) originated from
 # this instance (identified by Referer: .../$slug/...) but lost the /$slug prefix
@@ -1247,6 +1283,10 @@ if (\$uri ~* ^/$slug(?:/|$)) {
 }
 if (\$uri ~* ^/(?:manage|api/wtc)) {
     set \$wtc_sub_${slug_var} "";
+}
+set \$wtc_req_uri_${slug_var} \$request_uri;
+if (\$request_uri !~* "^/$slug(?:/|\?|\$)") {
+    set \$wtc_req_uri_${slug_var} "/$slug\$request_uri";
 }
 if (\$wtc_sub_${slug_var} = "R") {
     rewrite ^/(.*)\$ /$slug/\$1 last;
@@ -1343,11 +1383,13 @@ location ^~ /$slug/ {
         fastcgi_param SCRIPT_NAME /$slug/\$fastcgi_script_name;
         fastcgi_param PATH_INFO \$fastcgi_path_info;
         fastcgi_param DOCUMENT_ROOT $webroot;
-        fastcgi_param REQUEST_URI \$document_uri\$is_args\$args;
+        fastcgi_param REQUEST_URI \$wtc_req_uri_${slug_var};
         fastcgi_param HTTP_X_FORWARDED_PREFIX /$slug;
         fastcgi_param HTTP_X_FORWARDED_PROTO \$scheme;
         fastcgi_param HTTP_X_FORWARDED_HOST \$http_host;
         fastcgi_pass unix:/run/php/wtc-site.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_read_timeout 600s;
         fastcgi_send_timeout 600s;
     }
@@ -1366,12 +1408,14 @@ location @${slug}_fcgi {
     fastcgi_param SCRIPT_FILENAME $webroot/index.php;
     fastcgi_param SCRIPT_NAME /$slug/index.php;
     fastcgi_param DOCUMENT_ROOT $webroot;
-    fastcgi_param REQUEST_URI \$document_uri\$is_args\$args;
+    fastcgi_param REQUEST_URI \$wtc_req_uri_${slug_var};
     fastcgi_param QUERY_STRING \$query_string;
     fastcgi_param HTTP_X_FORWARDED_PREFIX /$slug;
     fastcgi_param HTTP_X_FORWARDED_PROTO \$scheme;
     fastcgi_param HTTP_X_FORWARDED_HOST \$http_host;
     fastcgi_pass unix:/run/php/wtc-site.sock;
+    fastcgi_buffer_size 32k;
+    fastcgi_buffers 16 16k;
     fastcgi_read_timeout 600s;
     fastcgi_send_timeout 600s;
 }
@@ -1430,6 +1474,21 @@ server {
 
     client_max_body_size 10240m;
 
+    # Never expose index.php / index.html / index.htm in the browser URL
+    set \$wtc_port_idx "";
+    if (\$request_uri ~* "^(/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?\$") {
+        set \$wtc_port_idx \$1;
+    }
+    if (\$request_uri ~* "^/index\.php(/[^\?]*)(?:\?.*)?\$") {
+        set \$wtc_port_idx \$1;
+    }
+    if (\$request_method !~ ^(?:GET|HEAD)\$) {
+        set \$wtc_port_idx "";
+    }
+    if (\$wtc_port_idx != "") {
+        return 301 \$wtc_port_idx\$is_args\$args;
+    }
+
     location / {
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
@@ -1444,6 +1503,8 @@ server {
         try_files \$uri =404;
         include fastcgi_params;
         fastcgi_pass unix:/run/php/wtc-site.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_index index.php;
         fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
     }
@@ -1462,6 +1523,21 @@ server {
 
     client_max_body_size 10240m;
 
+    # Never expose index.php / index.html / index.htm in the browser URL
+    set \$wtc_port_idx "";
+    if (\$request_uri ~* "^(/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?\$") {
+        set \$wtc_port_idx \$1;
+    }
+    if (\$request_uri ~* "^/index\.php(/[^\?]*)(?:\?.*)?\$") {
+        set \$wtc_port_idx \$1;
+    }
+    if (\$request_method !~ ^(?:GET|HEAD)\$) {
+        set \$wtc_port_idx "";
+    }
+    if (\$wtc_port_idx != "") {
+        return 301 \$wtc_port_idx\$is_args\$args;
+    }
+
     location / {
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
@@ -1476,6 +1552,8 @@ server {
         try_files \$uri =404;
         include fastcgi_params;
         fastcgi_pass unix:/run/php/wtc-site.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_index index.php;
         fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
     }
@@ -1484,6 +1562,78 @@ server {
 }
 EOF
   fi
+  chmod 0644 "$out" 2>/dev/null || true
+}
+
+# Generate domain-based virtual host config (HTTP + HTTPS) for simulating external domain/subdomain traffic.
+generate_site_domain_nginx_conf() {
+  local site="$1" slug="$2" domain="$3" webroot="$4" out="$5"
+  local crt="/etc/ssl/wtc-ui/wtc-ui.crt"
+  local key="/etc/ssl/wtc-ui/wtc-ui.key"
+  mkdir -p "$(dirname "$out")"
+
+  local ssl_block=""
+  if [ -f "$crt" ] && [ -f "$key" ]; then
+    ssl_block="    listen 443 ssl;
+    listen [::]:443 ssl;
+    ssl_certificate $crt;
+    ssl_certificate_key $key;
+    ssl_protocols TLSv1.2 TLSv1.3;"
+  fi
+
+  cat > "$out" <<EOF
+# WTC Managed Domain Vhost: $site ($domain)
+server {
+    listen 80;
+    listen [::]:80;
+$ssl_block
+    server_name $domain *.$domain;
+    include /etc/nginx/wtc-force-https.conf;
+    root $webroot;
+    index index.php index.html index.htm;
+
+    client_max_body_size 10240m;
+
+    # Never expose index.php / index.html / index.htm in the browser URL
+    set \$wtc_dom_idx "";
+    if (\$request_uri ~* "^(/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?\$") {
+        set \$wtc_dom_idx \$1;
+    }
+    if (\$request_uri ~* "^/index\.php(/[^\?]*)(?:\?.*)?\$") {
+        set \$wtc_dom_idx \$1;
+    }
+    if (\$request_method !~ ^(?:GET|HEAD)\$) {
+        set \$wtc_dom_idx "";
+    }
+    if (\$wtc_dom_idx != "") {
+        return 301 \$wtc_dom_idx\$is_args\$args;
+    }
+
+    location / {
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+
+    location ^~ /storage/ {
+        root $webroot;
+        access_log off;
+        expires 30d;
+    }
+
+    location ~ \.php$ {
+        try_files \$uri =404;
+        include fastcgi_params;
+        fastcgi_pass unix:/run/php/wtc-site.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
+        fastcgi_param HTTP_X_FORWARDED_PROTO \$scheme;
+        fastcgi_param HTTP_X_FORWARDED_HOST \$http_host;
+    }
+
+    location ~ /\. { deny all; }
+}
+EOF
   chmod 0644 "$out" 2>/dev/null || true
 }
 

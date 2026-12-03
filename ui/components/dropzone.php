@@ -1859,7 +1859,7 @@ REDIS_PORT=6379`;
         sendUpload(fd);
     }
 
-    async function uploadFolderForSite(filesWithPaths, targetSiteName, forceSpinUp = true, customPatterns = null, isPrimary = null, recentMinutes = 0) {
+    async function uploadFolderForSite(filesWithPaths, targetSiteName, forceSpinUp = true, customPatterns = null, isPrimary = null, recentMinutes = 0, ramOnly = false, silent = false) {
         const siteName = (targetSiteName || siteInput.value || 'site-' + Date.now()).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
         siteInput.value = siteName;
         detectedStackId = detectStackFromPaths(filesWithPaths.map(x => x.path));
@@ -1904,7 +1904,9 @@ REDIS_PORT=6379`;
             .filter(item => item.path !== '');
 
         const filtered = normalizedItems.filter(item => {
-            const top = item.path.split('/')[0].toLowerCase();
+            const pLower = item.path.toLowerCase();
+            const top = pLower.split('/')[0];
+            if (pLower === 'public/hot' || pLower.endsWith('/public/hot')) return false;
             return !['vendor', 'node_modules', '.git', '.github', 'storage'].includes(top);
         });
         let uploadList = filtered.length > 0 ? filtered : normalizedItems;
@@ -1942,6 +1944,9 @@ REDIS_PORT=6379`;
         fd.append('deploy_mode', 'standard');
         fd.append('site', siteName);
         fd.append('protected_patterns', JSON.stringify(prot));
+        if (ramOnly) {
+            fd.append('ram_only', '1');
+        }
         if (isIncremental) {
             fd.append('incremental_upload', '1');
             fd.append('recent_minutes', String(mins));
@@ -1953,10 +1958,12 @@ REDIS_PORT=6379`;
             const packLabel = isIncremental
                 ? `📦 Packaging ${uploadList.length} file(s) saved in the past ${mins}m...`
                 : `📦 Packaging ${uploadList.length} files in browser memory...`;
-            showProgress(packLabel, 10);
+            if (!silent) showProgress(packLabel, 10);
             const zipBlob = await createZipFromFiles(uploadList, (cur, total) => {
-                const pct = Math.round((cur / total) * 30);
-                showProgress(`📦 Bundling files in memory: ${cur} / ${total}`, pct);
+                if (!silent) {
+                    const pct = Math.round((cur / total) * 30);
+                    showProgress(`📦 Bundling files in memory: ${cur} / ${total}`, pct);
+                }
             });
             const zipFile = new File([zipBlob], siteName + '.zip', { type: 'application/zip' });
             fd.append('archive', zipFile);
@@ -1968,9 +1975,19 @@ REDIS_PORT=6379`;
             });
         }
 
-        const streamLabel = isIncremental
-            ? `🚀 Uploading ${uploadList.length} recently saved file(s) to overlay '${siteName}'...`
-            : `🚀 Streaming to auto-update '${siteName}' directly in RAM disk...`;
+        if (silent) {
+            const resp = await fetch('/', { method: 'POST', body: fd });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const json = await resp.json();
+            if (json && json.ok) recordLastUploadAt(siteName);
+            return json;
+        }
+
+        const streamLabel = ramOnly
+            ? `⚡ Fast RAM-only upload (${uploadList.length} files) to '${siteName}'...`
+            : (isIncremental
+                ? `🚀 Uploading ${uploadList.length} recently saved file(s) to overlay '${siteName}'...`
+                : `🚀 Streaming to auto-update '${siteName}' directly in RAM disk...`);
         showProgress(streamLabel, 35);
         sendUpload(fd);
     }
@@ -2008,6 +2025,9 @@ REDIS_PORT=6379`;
                 if (xhr.status === 200) {
                     try {
                         const res = JSON.parse(xhr.responseText);
+                        if (res && res.ok && res.site) {
+                            recordLastUploadAt(res.site);
+                        }
                         progressBar.style.width = '100%';
                         progressStatus.textContent = res.spun_up ? 'Spinning up in RAM...' : 'Site packaged!';
                         setTimeout(() => {
@@ -2042,11 +2062,15 @@ REDIS_PORT=6379`;
                                 </div>
                             ` : '';
 
-                            const catalogHtml = res.catalog_rebuilding ? `
+                            const catalogHtml = res.ram_only ? `
+                                <div style="background:#0e1d15;border:1px solid #2ea043;border-radius:6px;padding:8px 12px;margin:10px 0;text-align:left;font-size:0.82rem;color:#7ee787">
+                                    ⚡ <b>RAM-Only Fast Update:</b> Replaced files directly in RAM (<code>/mnt/ramdisk/sites</code>) without writing to the SD card.
+                                </div>
+                            ` : (res.catalog_rebuilding ? `
                                 <div style="background:#0d1825;border:1px solid #388bfd;border-radius:6px;padding:8px 12px;margin:10px 0;text-align:left;font-size:0.82rem;color:#79c0ff">
                                     💾 <b>SD Catalog Sync:</b> Live site files were replaced directly in RAM for immediate access; rebuilding <code>${res.site}.tar.gz</code> on the SD card in the background.
                                 </div>
-                            ` : '';
+                            ` : '');
 
                             resultBox.innerHTML = `
                                 <div class="success-banner">
@@ -2146,10 +2170,80 @@ REDIS_PORT=6379`;
         }
     }
 
-    async function pickDirectoryFast(fallbackInputId, onFilesSelected) {
+    function openHandleDb() {
+        return new Promise((resolve, reject) => {
+            if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
+            const req = indexedDB.open('wtc_dir_handles', 1);
+            req.onupgradeneeded = () => {
+                if (!req.result.objectStoreNames.contains('handles')) {
+                    req.result.createObjectStore('handles');
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async function saveDirHandle(key, handle) {
+        try {
+            const db = await openHandleDb();
+            await new Promise((res, rej) => {
+                const tx = db.transaction('handles', 'readwrite');
+                tx.objectStore('handles').put(handle, key);
+                tx.oncomplete = res;
+                tx.onerror = () => rej(tx.error);
+            });
+        } catch (_) {}
+    }
+
+    async function loadDirHandle(key) {
+        try {
+            const db = await openHandleDb();
+            return await new Promise((res, rej) => {
+                const tx = db.transaction('handles', 'readonly');
+                const r = tx.objectStore('handles').get(key);
+                r.onsuccess = () => res(r.result || null);
+                r.onerror = () => rej(r.error);
+            });
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async function getOrPickDirHandle(siteName, allowPicker = true) {
+        let handle = await loadDirHandle('site:' + siteName);
+        if (!handle) handle = await loadDirHandle('__last__');
+        if (handle) {
+            try {
+                let perm = await handle.queryPermission({ mode: 'read' });
+                if (perm !== 'granted' && allowPicker) {
+                    perm = await handle.requestPermission({ mode: 'read' });
+                }
+                if (perm === 'granted') {
+                    await saveDirHandle('site:' + siteName, handle);
+                    return handle;
+                }
+            } catch (_) {
+                handle = null;
+            }
+        }
+        if (!allowPicker || typeof window.showDirectoryPicker !== 'function' || !window.isSecureContext) {
+            return null;
+        }
+        const picked = await window.showDirectoryPicker({ mode: 'read' });
+        await saveDirHandle('site:' + siteName, picked);
+        await saveDirHandle('__last__', picked);
+        return picked;
+    }
+
+    async function pickDirectoryFast(fallbackInputId, onFilesSelected, saveKey = '__last__') {
         if (typeof window.showDirectoryPicker === 'function' && window.isSecureContext) {
             try {
                 const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+                await saveDirHandle('__last__', dirHandle);
+                if (saveKey && saveKey !== '__last__') {
+                    await saveDirHandle('site:' + saveKey, dirHandle);
+                }
                 showProgress(`📂 Fast-scanning '${dirHandle.name}' (skipping node_modules, vendor, .git)...`, 8);
                 const list = [];
                 await walkDirectoryHandle(dirHandle, dirHandle.name, list);
@@ -2169,6 +2263,349 @@ REDIS_PORT=6379`;
         return false;
     }
 
+    async function fastReuploadRamOnly(siteName, isPrimary = false) {
+        if (!window.isSecureContext || typeof window.showDirectoryPicker !== 'function') {
+            alert('Fast one-click folder access requires HTTPS (port 4486) in Chrome or Edge.');
+            return;
+        }
+        const btn = document.getElementById('btn-fast-ram-' + siteName);
+        const setBtnState = (text, disabled, border = '#2ea043', color = '#7ee787', bg = '') => {
+            if (!btn) return;
+            btn.textContent = text;
+            btn.disabled = disabled;
+            btn.style.borderColor = border;
+            btn.style.color = color;
+            btn.style.background = bg;
+        };
+        try {
+            setBtnState('⏳ Scanning...', true, '#d29922', '#e3b341', 'rgba(210, 153, 34, 0.14)');
+            const dirHandle = await getOrPickDirHandle(siteName, true);
+            if (!dirHandle) {
+                setBtnState('⚡ Fast RAM', false);
+                return;
+            }
+            showProgress(`⚡ Fast-scanning '${dirHandle.name}' for RAM-only upload...`, 8);
+            const list = [];
+            await walkDirectoryHandle(dirHandle, dirHandle.name, list);
+            setBtnState(`⏳ Uploading (${list.length})...`, true, '#388bfd', '#79c0ff', 'rgba(56, 139, 253, 0.14)');
+            const res = await uploadFolderForSite(list, siteName, true, null, isPrimary, 0, true, true);
+            progressBox.style.display = 'none';
+            if (res && res.ok) {
+                const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                setBtnState('✅ Synced to RAM', false, '#2ea043', '#7ee787', 'rgba(46, 160, 67, 0.2)');
+                showWatchToast(`⚡ Fast RAM Updated (${siteName})`, `Replaced files from '${dirHandle.name}' in RAM only (no SD write) · ${nowStr}`);
+                setTimeout(() => setBtnState('⚡ Fast RAM', false), 3000);
+            } else {
+                setBtnState('❌ Failed', false, '#da3633', '#ff7b72', 'rgba(218, 54, 51, 0.15)');
+                setTimeout(() => setBtnState('⚡ Fast RAM', false), 3000);
+            }
+        } catch (err) {
+            progressBox.style.display = 'none';
+            if (err && err.name === 'AbortError') {
+                setBtnState('⚡ Fast RAM', false);
+                return;
+            }
+            setBtnState('❌ Error', false, '#da3633', '#ff7b72', 'rgba(218, 54, 51, 0.15)');
+            setTimeout(() => setBtnState('⚡ Fast RAM', false), 3000);
+            alert('Fast RAM upload failed: ' + (err.message || err));
+        }
+    }
+
+    const activeWatches = new Map();
+
+    function formatUploadTime(ts) {
+        if (!ts || isNaN(ts)) return '';
+        const d = new Date(ts);
+        const now = new Date();
+        const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        if (d.toDateString() === now.toDateString()) return timeStr;
+        return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + timeStr;
+    }
+
+    function getLastUploadAt(siteName) {
+        try {
+            const raw = localStorage.getItem('wtc_last_upload_at_' + siteName);
+            const n = parseInt(raw || '0', 10);
+            return (!isNaN(n) && n > 0) ? n : 0;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    function renderLastUploadBadge(siteName) {
+        const el = document.getElementById('last-upload-' + siteName);
+        if (!el) return;
+        const ts = getLastUploadAt(siteName);
+        if (ts > 0) {
+            el.style.display = 'inline-block';
+            el.textContent = '📤 Last upload: ' + formatUploadTime(ts);
+            el.title = 'Last files uploaded at ' + new Date(ts).toLocaleString();
+        } else {
+            el.style.display = 'none';
+            el.textContent = '';
+        }
+    }
+
+    function recordLastUploadAt(siteName, ts = Date.now()) {
+        try {
+            localStorage.setItem('wtc_last_upload_at_' + siteName, String(ts));
+        } catch (_) {}
+        renderLastUploadBadge(siteName);
+    }
+
+    function getWatchIntervalSeconds() {
+        try {
+            const inp = document.getElementById('wtcWatchIntervalSec');
+            const raw = inp ? inp.value : localStorage.getItem('wtc_watch_interval_sec');
+            const n = parseInt(raw || '5', 10);
+            return (!isNaN(n) && n >= 3) ? Math.min(n, 3600) : 5;
+        } catch (_) {
+            return 5;
+        }
+    }
+
+    function setWatchIntervalSeconds(val) {
+        const n = parseInt(val, 10);
+        const clamped = (!isNaN(n) && n >= 3) ? Math.min(n, 3600) : 5;
+        try {
+            localStorage.setItem('wtc_watch_interval_sec', String(clamped));
+            const inp = document.getElementById('wtcWatchIntervalSec');
+            if (inp) inp.value = String(clamped);
+        } catch (_) {}
+        for (const [siteName, w] of activeWatches.entries()) {
+            clearInterval(w.timer);
+            w.intervalSec = clamped;
+            w.timer = setInterval(() => runWatchTick(siteName), clamped * 1000);
+            updateWatchUi(siteName, `📡 Watch interval updated to every ${clamped}s`, true, clamped);
+        }
+        return clamped;
+    }
+
+    function showWatchToast(title, detail) {
+        if (window.wtcSpa && window.wtcSpa.showFlash) {
+            window.wtcSpa.showFlash('ok', `${title} — ${detail}`);
+        }
+        let toast = document.getElementById('wtcWatchToast');
+        if (!toast) {
+            toast = document.createElement('div');
+            toast.id = 'wtcWatchToast';
+            toast.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:10000;max-width:420px;background:#0e1d15;border:1px solid #2ea043;color:#e6edf3;border-radius:8px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:0.84rem;display:none';
+            document.body.appendChild(toast);
+        }
+        toast.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px"><div><div style="font-weight:700;color:#7ee787">${title}</div><div style="color:#c9d1d9;margin-top:3px;font-size:0.78rem">${detail}</div></div><button type="button" onclick="this.closest('#wtcWatchToast').style.display='none'" style="background:none;border:0;color:#8b949e;cursor:pointer;font-size:1rem;line-height:1">✕</button></div>`;
+        toast.style.display = 'block';
+        clearTimeout(toast._hideTimer);
+        toast._hideTimer = setTimeout(() => { toast.style.display = 'none'; }, 7000);
+    }
+
+    function updateWatchUi(siteName, stateText, isActive, intervalSec = null, debugInfo = null) {
+        const sec = intervalSec || getWatchIntervalSeconds();
+        const w = activeWatches.get(siteName);
+        const mins = w ? w.mins : 2;
+        const dbg = debugInfo || (w && w.debugInfo) || null;
+        const btn = document.getElementById('btn-watch-' + siteName);
+        const statusEl = document.getElementById('watch-status-' + siteName);
+        if (btn) {
+            const dbgLabel = (dbg && dbg.has_vite && dbg.port) ? ` · Vite :${dbg.port}` : (dbg && dbg.active ? ' · Debug' : '');
+            btn.textContent = isActive ? `⏹️ Watching (${mins}m / ${sec}s${dbgLabel})` : '📡 Watcher (2m)';
+            btn.style.borderColor = isActive ? '#2ea043' : '#388bfd';
+            btn.style.color = isActive ? '#7ee787' : '#79c0ff';
+            btn.style.background = isActive ? 'rgba(46, 160, 67, 0.15)' : '';
+        }
+        if (statusEl) {
+            if (isActive && stateText) {
+                statusEl.style.display = 'inline-block';
+                statusEl.textContent = stateText;
+            } else {
+                statusEl.style.display = 'none';
+                statusEl.textContent = '';
+            }
+        }
+    }
+
+    async function startDebugMode(siteName) {
+        const fd = new FormData();
+        fd.append('csrf', csrfToken);
+        fd.append('action', 'debug_start');
+        fd.append('site', siteName);
+        fd.append('host', window.location.hostname || '');
+        const resp = await fetch('/', { method: 'POST', body: fd });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return await resp.json();
+    }
+
+    async function stopDebugMode(siteName) {
+        try { localStorage.removeItem('wtc_watcher_active_' + siteName); } catch (_) {}
+        const fd = new FormData();
+        fd.append('csrf', csrfToken);
+        fd.append('action', 'debug_stop');
+        fd.append('site', siteName);
+        const resp = await fetch('/', { method: 'POST', body: fd });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return await resp.json();
+    }
+
+    async function getDebugStatus(siteName = '') {
+        const q = siteName ? ('&site=' + encodeURIComponent(siteName)) : '';
+        const resp = await fetch('/?action=debug_status' + q);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return await resp.json();
+    }
+
+    async function runWatchTick(siteName) {
+        const w = activeWatches.get(siteName);
+        if (!w || w.busy) return;
+        w.busy = true;
+        const scanStartedAt = Date.now();
+        try {
+            const list = [];
+            await walkDirectoryHandle(w.handle, w.handle.name, list);
+            const lastUploadTs = getLastUploadAt(siteName);
+            let cutoffMs;
+            if (!w.lastScanAt) {
+                cutoffMs = lastUploadTs > 0 ? lastUploadTs : (scanStartedAt - (w.mins * 60 * 1000));
+            } else {
+                cutoffMs = Math.max(w.lastScanAt - 2000, lastUploadTs > 0 ? lastUploadTs : 0);
+            }
+            const changed = [];
+            for (const item of list) {
+                if (item.isPlaceholder || !item.file || typeof item.file.lastModified !== 'number') continue;
+                const pNorm = (item.path || '').replace(/\\/g, '/').toLowerCase();
+                if (pNorm === 'public/hot' || pNorm.endsWith('/public/hot')) continue;
+                if (item.file.lastModified < cutoffMs) continue;
+                const prevMtime = w.seen.get(item.path) || 0;
+                if (item.file.lastModified > prevMtime) {
+                    changed.push(item);
+                }
+            }
+            if (changed.length > 0) {
+                const effectiveMins = Math.max(w.mins, Math.ceil((scanStartedAt - cutoffMs) / 60000) + 1);
+                updateWatchUi(siteName, `📡 Syncing ${changed.length} updated file(s) to RAM...`, true, w.intervalSec, w.debugInfo);
+                const res = await uploadFolderForSite(changed, siteName, true, null, w.isPrimary, effectiveMins, true, true);
+                if (res && res.ok) {
+                    for (const item of changed) {
+                        w.seen.set(item.path, item.file.lastModified);
+                    }
+                    recordLastUploadAt(siteName, scanStartedAt);
+                    w.lastScanAt = scanStartedAt;
+                    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                    const names = changed.slice(0, 4).map(c => c.path.split('/').pop());
+                    const preview = names.join(', ') + (changed.length > 4 ? ` + ${changed.length - 4} more` : '');
+                    const hmrHint = (w.debugInfo && w.debugInfo.has_vite && w.debugInfo.port) ? ` · Vite HMR :${w.debugInfo.port}` : '';
+                    updateWatchUi(siteName, `📡 Updated ${changed.length} file(s) at ${nowStr} (RAM${hmrHint})`, true, w.intervalSec, w.debugInfo);
+                    showWatchToast(`📡 ${changed.length} file(s) synced to RAM (${siteName})`, `${preview} · ${nowStr}${hmrHint}`);
+                } else {
+                    updateWatchUi(siteName, `⚠️ Watch sync error`, true, w.intervalSec, w.debugInfo);
+                }
+            } else {
+                w.lastScanAt = scanStartedAt;
+                const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                const hmrHint = (w.debugInfo && w.debugInfo.has_vite && w.debugInfo.port) ? ` · Vite :${w.debugInfo.port}` : '';
+                const sinceStr = lastUploadTs > 0 ? ` · since ${formatUploadTime(lastUploadTs)}` : '';
+                updateWatchUi(siteName, `📡 Watching '${w.handle.name}' (every ${w.intervalSec}s${hmrHint}${sinceStr}) · ${nowStr}`, true, w.intervalSec, w.debugInfo);
+            }
+        } catch (err) {
+            updateWatchUi(siteName, `⚠️ Watch error: ${err.message || err}`, true, w.intervalSec, w.debugInfo);
+        } finally {
+            w.busy = false;
+        }
+    }
+
+    /**
+     * Launch app + frontend in Debug Mode (Laravel APP_DEBUG + Vite HMR) and start a 2-minute folder watcher
+     * that replaces recently edited files directly in RAM without rebuilding.
+     */
+    async function watcher(siteName, isPrimary = false, opts = {}) {
+        const mins = (typeof opts.mins === 'number' && opts.mins > 0) ? opts.mins : 2;
+        const useDebug = opts.debug !== false;
+        const intervalSec = opts.intervalSec || null;
+
+        if (activeWatches.has(siteName)) {
+            const existing = activeWatches.get(siteName);
+            clearInterval(existing.timer);
+            activeWatches.delete(siteName);
+            try { localStorage.removeItem('wtc_watcher_active_' + siteName); } catch (_) {}
+            updateWatchUi(siteName, '', false);
+            if (existing.debugInfo && existing.debugInfo.active && !opts.keepDebug) {
+                try {
+                    await stopDebugMode(siteName);
+                    const dbgBar = document.getElementById('debug-actions-' + siteName);
+                    if (dbgBar) dbgBar.style.display = 'none';
+                    showWatchToast(`⏹️ Watcher & Debug stopped (${siteName})`, 'Vite dev server stopped and public/hot removed.');
+                } catch (_) {}
+            }
+            return { ok: true, stopped: true };
+        }
+        if (!window.isSecureContext || typeof window.showDirectoryPicker !== 'function') {
+            alert('Auto-watch folder monitoring requires HTTPS (port 4486) in Chrome or Edge.');
+            return { ok: false };
+        }
+        try {
+            const dirHandle = await getOrPickDirHandle(siteName, !opts.silentRestore);
+            if (!dirHandle) return { ok: false };
+            const sec = intervalSec ? setWatchIntervalSeconds(intervalSec) : getWatchIntervalSeconds();
+            let debugInfo = opts.existingDebugInfo || null;
+
+            if (useDebug && !(debugInfo && debugInfo.active)) {
+                updateWatchUi(siteName, `🐞 Launching Debug Mode (Laravel + Vite HMR) for '${siteName}'...`, true, sec);
+                try {
+                    debugInfo = await startDebugMode(siteName);
+                    if (!debugInfo || !debugInfo.ok) {
+                        const errMsg = (debugInfo && debugInfo.error) ? debugInfo.error : 'Debug mode failed to start';
+                        showWatchToast(`⚠️ Debug Mode warning (${siteName})`, errMsg);
+                    } else if (!opts.silentRestore) {
+                        const dbgBar = document.getElementById('debug-actions-' + siteName);
+                        if (dbgBar) dbgBar.style.display = 'inline-flex';
+                        const mgmtSel = document.getElementById('mgmtSiteSelect');
+                        if (mgmtSel) {
+                            const opt = Array.from(mgmtSel.options).find(o => o.value === siteName);
+                            if (opt) {
+                                opt.dataset.debug = '1';
+                                if (!opt.textContent.includes('🐞')) opt.textContent += ' 🐞 Debug';
+                                if (typeof window.selectMgmtSite === 'function') {
+                                    window.selectMgmtSite(siteName, opt.dataset.stack || '');
+                                }
+                            }
+                        }
+                        const viteMsg = debugInfo.has_vite && debugInfo.url
+                            ? `Vite HMR live at ${debugInfo.url} (no rebuild needed)`
+                            : 'Laravel APP_DEBUG=true & caches cleared';
+                        showWatchToast(`🐞 Debug Mode Ready (${siteName})`, viteMsg);
+                    }
+                } catch (dbgErr) {
+                    showWatchToast(`⚠️ Debug Mode error (${siteName})`, dbgErr.message || String(dbgErr));
+                }
+            }
+
+            const watchState = {
+                handle: dirHandle,
+                isPrimary,
+                mins,
+                intervalSec: sec,
+                debugInfo,
+                seen: new Map(),
+                lastScanAt: 0,
+                busy: false,
+                timer: null
+            };
+            activeWatches.set(siteName, watchState);
+            try { localStorage.setItem('wtc_watcher_active_' + siteName, JSON.stringify({ isPrimary, mins })); } catch (_) {}
+            updateWatchUi(siteName, `📡 Starting ${mins}m watcher (every ${sec}s) on '${dirHandle.name}'...`, true, sec, debugInfo);
+            await runWatchTick(siteName);
+            watchState.timer = setInterval(() => runWatchTick(siteName), sec * 1000);
+            return { ok: true, site: siteName, mins, intervalSec: sec, debug: debugInfo };
+        } catch (err) {
+            if (err && err.name !== 'AbortError') {
+                alert('Failed to start watcher: ' + (err.message || err));
+            }
+            return { ok: false, error: err && err.message ? err.message : String(err) };
+        }
+    }
+
+    async function toggleRamWatch(siteName, isPrimary = false, mins = 2, intervalSec = null) {
+        return watcher(siteName, isPrimary, { mins, intervalSec, debug: true });
+    }
+
     window.browseMainFolder = function() {
         pickDirectoryFast('folderInput', (list, rootName) => {
             processScannedFiles(list, siteInput.value || rootName);
@@ -2185,9 +2622,63 @@ REDIS_PORT=6379`;
         }
     }
 
+    async function restoreWatchers() {
+        const btns = document.querySelectorAll('[id^="btn-watch-"]');
+        if (!btns.length) return;
+        let serverDebug = {};
+        try {
+            serverDebug = await getDebugStatus('');
+        } catch (_) {}
+        for (const btn of btns) {
+            const siteName = btn.id.slice('btn-watch-'.length);
+            if (!siteName || activeWatches.has(siteName)) continue;
+            let saved = null;
+            try {
+                const raw = localStorage.getItem('wtc_watcher_active_' + siteName);
+                if (raw) saved = JSON.parse(raw);
+            } catch (_) {}
+            const dbg = (serverDebug && serverDebug[siteName] && serverDebug[siteName].active) ? serverDebug[siteName] : null;
+            if (!saved && !dbg) continue;
+
+            const isPrimary = saved ? !!saved.isPrimary : false;
+            const mins = (saved && saved.mins) ? saved.mins : 2;
+            const handle = await getOrPickDirHandle(siteName, false);
+            if (handle) {
+                await watcher(siteName, isPrimary, { mins, debug: true, silentRestore: true, existingDebugInfo: dbg });
+            } else if (dbg) {
+                // Browser requires a user click to re-grant folder permission after full refresh; show Debug active state
+                btn.textContent = `▶️ Resume Watcher (${mins}m)`;
+                btn.style.borderColor = '#d29922';
+                btn.style.color = '#e3b341';
+                btn.style.background = 'rgba(210, 153, 34, 0.12)';
+                const statusEl = document.getElementById('watch-status-' + siteName);
+                if (statusEl) {
+                    statusEl.style.display = 'inline-block';
+                    statusEl.textContent = `🐞 Debug active on server — click Resume Watcher to reconnect local folder`;
+                }
+            }
+        }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => { restoreWatchers(); });
+    } else {
+        setTimeout(() => { restoreWatchers(); }, 50);
+    }
+
+    window.watcher = watcher;
     window.wtcDropzone = {
         uploadSingleArchive,
         uploadFolderForSite,
+        fastReuploadRamOnly,
+        watcher,
+        toggleRamWatch,
+        startDebugMode,
+        stopDebugMode,
+        getDebugStatus,
+        renderLastUploadBadge,
+        getWatchIntervalSeconds,
+        setWatchIntervalSeconds,
         pickDirectoryFast,
         readDirectoryRecursive,
         createZipFromFiles,

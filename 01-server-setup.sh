@@ -40,8 +40,18 @@ bind-address = 127.0.0.1
 EOF
 chmod 0644 /etc/mysql/mariadb.conf.d/99-wtc-bind.cnf 2>/dev/null || true
 [ -d /etc/mysql/conf.d ] && cp -f /etc/mysql/mariadb.conf.d/99-wtc-bind.cnf /etc/mysql/conf.d/99-wtc-bind.cnf 2>/dev/null || true
-systemctl enable --now mariadb avahi-daemon
-systemctl restart mariadb 2>/dev/null || true
+systemctl enable avahi-daemon 2>/dev/null || true
+systemctl enable mariadb 2>/dev/null || true
+if ! systemctl restart mariadb 2>/dev/null; then
+  if ls /etc/mysql/mariadb.conf.d/provider_*.cnf >/dev/null 2>&1; then
+    echo "    Disabling mismatched MariaDB provider_*.cnf plugin configs and retrying..."
+    for pcnf in /etc/mysql/mariadb.conf.d/provider_*.cnf; do
+      [ -f "$pcnf" ] && mv -f "$pcnf" "${pcnf}.disabled" 2>/dev/null || true
+    done
+  fi
+  systemctl restart mariadb 2>/dev/null || true
+fi
+systemctl start avahi-daemon 2>/dev/null || true
 PHPV="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
 echo "    PHP $PHPV"
 
@@ -53,6 +63,7 @@ if [ -n "${SUDO_USER:-}" ]; then usermod -aG "$DROP_GROUP" "$SUDO_USER" || true;
 install -d /opt/wtc-web/sites/.previous /opt/wtc-web/ui /etc/wtc-web /var/log/wtc-web /var/lib/wtc-web/sessions /usr/local/lib/wtc-web /mnt/ramdisk
 chmod 0755 /opt/wtc-web /opt/wtc-web/sites
 chown wtc-ui:wtc-ui /var/lib/wtc-web/sessions && chmod 0700 /var/lib/wtc-web/sessions
+chown root:wtc-ui /var/lib/wtc-web && chmod 0775 /var/lib/wtc-web
 
 if [ ! -f /etc/wtc-web/wtc.conf ]; then
   cat > /etc/wtc-web/wtc.conf <<EOF
@@ -408,6 +419,21 @@ server {
     }
     default_type application/octet-stream;
 
+    # Never expose index.php / index.html / index.htm in the browser URL
+    set $wtc_root_idx "";
+    if ($request_uri ~* "^(/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?$") {
+        set $wtc_root_idx $1;
+    }
+    if ($request_uri ~* "^/index\.php(/[^\?]*)(?:\?.*)?$") {
+        set $wtc_root_idx $1;
+    }
+    if ($request_method !~ ^(?:GET|HEAD)$) {
+        set $wtc_root_idx "";
+    }
+    if ($wtc_root_idx != "") {
+        return 301 $wtc_root_idx$is_args$args;
+    }
+
     # Clean redirect to dedicated Management UI on Port 4485 (or 4486 over HTTPS)
     location = /manage {
         if ($scheme = https) {
@@ -450,6 +476,8 @@ server {
         fastcgi_param HTTP_X_FORWARDED_PROTO $scheme;
         fastcgi_param HTTP_X_FORWARDED_HOST $http_host;
         fastcgi_pass unix:/run/php/wtc-site.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_connect_timeout 3600s;
         fastcgi_read_timeout 3600s;
         fastcgi_send_timeout 3600s;
@@ -462,7 +490,7 @@ if [ ! -f "$UI_SSL_DIR/wtc-ui.crt" ] || [ ! -f "$UI_SSL_DIR/wtc-ui.key" ]; then
   mkdir -p "$UI_SSL_DIR"
   HOST_NOW="$(hostname -s 2>/dev/null || echo pilabwtc)"
   IP_NOW="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  SAN_LIST="DNS:pilabwtc.local,DNS:${HOST_NOW}.local,DNS:localhost,IP:127.0.0.1"
+  SAN_LIST="DNS:pilabwtc.local,DNS:*.pilabwtc.local,DNS:${HOST_NOW}.local,DNS:*.${HOST_NOW}.local,DNS:localhost,IP:127.0.0.1"
   [ -n "$IP_NOW" ] && SAN_LIST="${SAN_LIST},IP:${IP_NOW}"
   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
     -keyout "$UI_SSL_DIR/wtc-ui.key" \
@@ -508,6 +536,21 @@ server {
     }
     default_type application/octet-stream;
 
+    # Never expose index.php / index.html / index.htm in the browser URL
+    set \$wtc_root_idx "";
+    if (\$request_uri ~* "^(/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?\$") {
+        set \$wtc_root_idx \$1;
+    }
+    if (\$request_uri ~* "^/index\.php(/[^\?]*)(?:\?.*)?\$") {
+        set \$wtc_root_idx \$1;
+    }
+    if (\$request_method !~ ^(?:GET|HEAD)\$) {
+        set \$wtc_root_idx "";
+    }
+    if (\$wtc_root_idx != "") {
+        return 301 \$wtc_root_idx\$is_args\$args;
+    }
+
     location / {
         try_files \$uri \$uri/ /index.php\$is_args\$args;
     }
@@ -518,6 +561,8 @@ server {
         fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
         fastcgi_param DOCUMENT_ROOT \$realpath_root;
         fastcgi_pass unix:/run/php/wtc-ui.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_connect_timeout 3600s;
         fastcgi_read_timeout 3600s;
         fastcgi_send_timeout 3600s;
@@ -557,6 +602,21 @@ server {
     }
     default_type application/octet-stream;
 
+    # Never expose index.php / index.html / index.htm in the browser URL
+    set \$wtc_root_idx "";
+    if (\$request_uri ~* "^(/(?:.*/)?)index\.(?:php|html?|htm)(?:\?.*)?\$") {
+        set \$wtc_root_idx \$1;
+    }
+    if (\$request_uri ~* "^/index\.php(/[^\?]*)(?:\?.*)?\$") {
+        set \$wtc_root_idx \$1;
+    }
+    if (\$request_method !~ ^(?:GET|HEAD)\$) {
+        set \$wtc_root_idx "";
+    }
+    if (\$wtc_root_idx != "") {
+        return 301 \$wtc_root_idx\$is_args\$args;
+    }
+
     location / {
         try_files \$uri \$uri/ /index.php\$is_args\$args;
     }
@@ -567,6 +627,8 @@ server {
         fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
         fastcgi_param DOCUMENT_ROOT \$realpath_root;
         fastcgi_pass unix:/run/php/wtc-ui.sock;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
         fastcgi_connect_timeout 3600s;
         fastcgi_read_timeout 3600s;
         fastcgi_send_timeout 3600s;
@@ -663,6 +725,31 @@ Persistent=false
 WantedBy=timers.target
 EOF
 
+cat > /etc/systemd/system/wtc-cve-scan.service <<'EOF'
+[Unit]
+Description=WTC Background CVE Library & Code Security Worker
+After=wtc-ramdisk.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/wtc-manage --security-scan 1
+EOF
+
+cat > /etc/systemd/system/wtc-cve-scan.timer <<'EOF'
+[Unit]
+Description=Periodic Background CVE & Code Vulnerability Scan Timer
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
 cat > /etc/systemd/system/wtc-workers.service <<'EOF'
 [Unit]
 Description=WTC Background Workers Daemon (Laravel Queue & Scheduler)
@@ -731,7 +818,7 @@ fi
 
 echo "==> Enabling services"
 systemctl daemon-reload
-systemctl enable wtc-ramdisk.service wtc-site-loader.service wtc-dropbox.path wtc-save.timer wtc-workers.service nginx "$FPM_UNIT" ssh avahi-daemon
+systemctl enable wtc-ramdisk.service wtc-site-loader.service wtc-dropbox.path wtc-save.timer wtc-cve-scan.timer wtc-workers.service nginx "$FPM_UNIT" ssh avahi-daemon
 [ "$ENABLE_FTP" = yes ] && systemctl enable vsftpd || true
 
 echo "==> Optimizing boot performance & eliminating wait-online stalls"
@@ -766,7 +853,7 @@ systemctl restart wtc-workers.service 2>/dev/null || true
 echo "==> Starting Nginx and Dropbox watchers"
 nginx -t
 systemctl restart nginx || true
-systemctl start wtc-dropbox.path wtc-save.timer || true
+systemctl start wtc-dropbox.path wtc-save.timer wtc-cve-scan.timer || true
 
 echo "==> Loading default portal (site-alpha) into RAM"
 /usr/local/bin/wtc-site-service --swap site-alpha || true
